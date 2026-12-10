@@ -140,6 +140,9 @@ cargo run --release -- ~/Downloads     # run it
 CX_GPUI_SMOKE=1 cargo run              # open every view and dialog, then quit
 ```
 
+Linux release (.deb + AppImage, in Docker): `docker/linux-gpui/build.sh` → `dist/linux/`.
+Build dependencies are listed in `docker/linux-gpui/Dockerfile`.
+
 `CX_ISOLATED=<dir>` keeps all data and settings in `<dir>`, apart from your real ones.
 
 ### Tauri app, mobile, terminal UI and headless server

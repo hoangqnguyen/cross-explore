@@ -373,7 +373,9 @@ mod imp {
     use std::path::PathBuf;
     use std::process::Command;
 
-    const DESKTOP_ID: &str = "cross-explore-gpui.desktop";
+    // The same id the .deb installs, so making it the default doesn't add a
+    // second "Cross Explore" to the app menu (the user copy overrides it).
+    const DESKTOP_ID: &str = "cross-explore.desktop";
     const MIME: &str = "inode/directory";
 
     fn query() -> Option<String> {
@@ -406,11 +408,15 @@ mod imp {
     }
 
     pub fn make_default() -> Result<String, String> {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        // Inside an AppImage, current_exe is in a temporary mount: point at the AppImage.
+        let exe = match std::env::var_os("APPIMAGE") {
+            Some(p) => PathBuf::from(p),
+            None => std::env::current_exe().map_err(|e| e.to_string())?,
+        };
         let apps = data_dir().join("applications");
         std::fs::create_dir_all(&apps).map_err(|e| e.to_string())?;
         let entry = format!(
-            "[Desktop Entry]\nType=Application\nName=Cross Explore\nComment=File explorer\nExec=\"{}\" %f\nIcon=folder\nTerminal=false\nCategories=System;FileManager;\nMimeType={MIME};\n",
+            "[Desktop Entry]\nType=Application\nName=Cross Explore\nComment=File explorer\nExec=\"{}\" %f\nIcon=cross-explore\nTerminal=false\nCategories=System;FileManager;\nMimeType={MIME};\n",
             exe.display()
         );
         std::fs::write(apps.join(DESKTOP_ID), entry).map_err(|e| e.to_string())?;
