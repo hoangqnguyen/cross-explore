@@ -1,0 +1,43 @@
+[package]
+name = "cx-gpui"
+description = "Cross Explore desktop UI built natively with GPUI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cross-explore-gpui"
+path = "src/main.rs"
+
+[features]
+# Compile Metal shaders when the window opens instead of at build time, so a
+# build needs no Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`).
+default = ["runtime-shaders"]
+runtime-shaders = ["gpui_platform/runtime_shaders"]
+
+[dependencies]
+gpui = "0.3"
+gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11"] }
+cx-core.workspace = true
+cx-engine = { path = "../cx-engine" }
+cx-transfer = { path = "../cx-transfer" }
+cx-search = { path = "../cx-search" }
+cx-thumbs = { path = "../cx-thumbs" }
+cx-discovery = { path = "../cx-discovery" }
+cx-peer = { path = "../cx-peer" }
+cx-term = { path = "../cx-term" }
+alacritty_terminal = { version = "0.26", default-features = false }
+cx-cloud = { path = "../cx-cloud" }
+plist = "1"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util"] }
+tokio-util = "0.7"
+futures = "0.3"
+serde.workspace = true
+serde_json.workspace = true
+dirs.workspace = true
+anyhow = "1"
+unicode-segmentation = "1"
+url.workspace = true
+percent-encoding = "2"
+regex = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

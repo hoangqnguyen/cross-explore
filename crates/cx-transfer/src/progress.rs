@@ -22,8 +22,8 @@ impl Counters {
     }
 
     pub fn sub_total(&self, files: u64, bytes: u64) {
-        let _ = self.files_total.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(files)));
-        let _ = self.bytes_total.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(bytes)));
+        let _ = self.files_total.try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(files)));
+        let _ = self.bytes_total.try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(bytes)));
     }
 
     pub fn add_bytes(&self, n: u64) {
@@ -31,7 +31,7 @@ impl Counters {
     }
 
     pub fn sub_bytes(&self, n: u64) {
-        let _ = self.bytes_done.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(n)));
+        let _ = self.bytes_done.try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(n)));
     }
 
     pub fn file_done(&self) {
