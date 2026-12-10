@@ -22,6 +22,27 @@ dirs = "6"
 sysinfo = { version = "0.37", default-features = false, features = ["disk"] }
 tempfile = "3"
 
+# Image decoding and resizing are 20–50 times slower unoptimized: in a debug
+# build a photo's thumbnail took over a second. Optimize just those crates
+# (they rarely change, so this costs nothing per rebuild).
+[profile.dev.package]
+image = { opt-level = 3 }
+zune-jpeg = { opt-level = 3 }
+zune-core = { opt-level = 3 }
+zune-inflate = { opt-level = 3 }
+png = { opt-level = 3 }
+fdeflate = { opt-level = 3 }
+miniz_oxide = { opt-level = 3 }
+simd-adler32 = { opt-level = 3 }
+crc32fast = { opt-level = 3 }
+image-webp = { opt-level = 3 }
+gif = { opt-level = 3 }
+tiff = { opt-level = 3 }
+weezl = { opt-level = 3 }
+moxcms = { opt-level = 3 }
+pxfm = { opt-level = 3 }
+fast_image_resize = { opt-level = 3 }
+
 [profile.release]
 lto = true
 codegen-units = 1
@@ -31,3 +52,10 @@ strip = "debuginfo"
 # Unwind, don't abort: a bug in one background task fails that task
 # (a thumbnail, a listing) instead of closing the whole app.
 panic = "unwind"
+
+# Dependencies (GPUI's layout, text and rendering above all) are many times
+# slower unoptimized, which makes a debug build of the UI stutter. They rarely
+# change, so build them optimized in debug builds too; the workspace's own
+# crates stay unoptimized and rebuild as fast as before.
+[profile.dev.package."*"]
+opt-level = 2

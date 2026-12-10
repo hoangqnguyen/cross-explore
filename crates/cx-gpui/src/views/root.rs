@@ -5,15 +5,19 @@ use crate::commands::{self, RunCommand};
 use crate::settings::Settings;
 use crate::state::{self, AppState};
 use crate::theme::Theme;
+use crate::views::chrome::Chrome;
 use crate::views::pane::PaneView;
 use crate::views::status_bar::StatusBar;
 use crate::views::{command_bar, preview, quicklook, sidebar, terminal, titlebar, toasts, transfers};
 use crate::workspace::ws;
-use gpui::{div, prelude::*, px, Context, Entity, FocusHandle, MouseButton, Subscription, Window};
+use gpui::{div, prelude::*, px, Context, Entity, FocusHandle, MouseButton, StyleRefinement, Subscription, Window};
 
 pub struct Root {
     panes: [Entity<PaneView>; 2],
     status: Entity<StatusBar>,
+    titlebar: Entity<Chrome>,
+    command_bar: Entity<Chrome>,
+    sidebar: Entity<Chrome>,
     banner: crate::views::access_banner::AccessBanner,
     focus: FocusHandle,
     /// Where focus was before a menu opened (restored when it closes).
@@ -25,6 +29,9 @@ impl Root {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Root {
         let panes = [cx.new(|cx| PaneView::new(0, window, cx)), cx.new(|cx| PaneView::new(1, window, cx))];
         let status = cx.new(StatusBar::new);
+        let titlebar = cx.new(|cx| Chrome::new(titlebar::render, cx));
+        let command_bar = cx.new(|cx| Chrome::new(command_bar::render, cx));
+        let sidebar = cx.new(|cx| Chrome::new(sidebar::render, cx));
         let st = AppState::get(cx).clone();
         let subs = vec![
             cx.observe(&st.workspace, |_, _, cx| cx.notify()),
@@ -43,25 +50,35 @@ impl Root {
                 let s = Settings::get(cx);
                 let t = Theme::for_appearance(&s.theme, window.appearance(), s.compact);
                 cx.set_global(t);
-                cx.notify();
+                // Cached views don't see a new theme unless everything redraws.
+                window.refresh();
             }),
         ];
         let focus = cx.focus_handle();
         state::update_ui(cx, |u| u.focus_list_request = true);
         let mut banner = crate::views::access_banner::AccessBanner::default();
         banner.check(cx);
-        Root { panes, status, banner, focus, before_menu: None, _subs: subs }
+        Root { panes, status, titlebar, command_bar, sidebar, banner, focus, before_menu: None, _subs: subs }
+    }
+}
+
+impl Root {
+    /// The file list of pane `i`.
+    pub fn list(&self, i: usize, cx: &gpui::App) -> Entity<crate::views::file_list::FileList> {
+        self.panes[i].read(cx).list.clone()
     }
 }
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::perf::frame_begin();
         {
             // Keep the theme in step with the window and settings.
             let s = Settings::get(cx);
             let want = Theme::for_appearance(&s.theme, window.appearance(), s.compact);
             if want.dark != Theme::get(cx).dark || want.compact != Theme::get(cx).compact {
                 cx.set_global(want);
+                window.refresh();
             }
         }
         let t = *Theme::get(cx);
@@ -135,36 +152,47 @@ impl Render for Root {
             .text_color(t.text)
             .font_family(crate::theme::ui_font())
             .text_size(px(13.))
-            .child(titlebar::render(window, cx))
-            .child(command_bar::render(window, cx))
+            // The fixed parts are cached views: they redraw when what they
+            // show changes, not with every frame of the file list.
+            .child(self.titlebar.clone().cached(StyleRefinement::default().flex_none().w_full().h(px(titlebar::height()))))
+            .child(self.command_bar.clone().cached(StyleRefinement::default().flex_none().w_full().h(px(command_bar::height(&t)))))
             .children(banner)
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(sidebar::render(window, cx))
+                    .child(self.sidebar.clone().cached(StyleRefinement::default().flex_none().h_full().w(px(sidebar::width(cx)))))
                     .child(div().w(px(1.)).h_full().bg(t.stroke))
                     .child(
                         div()
                             .flex()
-                            .when(!dock_right, |d| d.flex_col())
+                            .flex_col()
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
+                            .bg(t.layer)
                             .child(
                                 div()
                                     .flex()
+                                    .when(!dock_right, |d| d.flex_col())
                                     .flex_1()
-                                    .min_h_0()
                                     .min_w_0()
-                                    .child(panes_el)
-                                    .when(preview_on, |d| d.child(div().w(px(1.)).h_full().bg(t.stroke)).child(preview::render(window, cx))),
+                                    .min_h_0()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .min_w_0()
+                                            .child(panes_el)
+                                            .when(preview_on, |d| d.child(div().w(px(1.)).h_full().bg(t.stroke)).child(preview::render(window, cx))),
+                                    )
+                                    .children(terminal_el),
                             )
-                            .children(terminal_el),
+                            .child(self.status.clone().cached(StyleRefinement::default().flex_none().w_full().h(px(crate::views::status_bar::HEIGHT)))),
                     ),
             )
-            .child(self.status.clone())
             .child(toasts::render(cx))
             .children(transfers::render(window, cx))
             .children(quicklook::render(window, cx))
@@ -182,5 +210,6 @@ impl Render for Root {
                 )
                 .child(crate::ui::menu::overlay(view, pos))
             })
+            .children(crate::perf::frame_end_marker())
     }
 }

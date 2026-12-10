@@ -165,7 +165,7 @@ impl Default for SettingsData {
             group_by: "none".into(),
             recent_destinations: vec![],
             stripes: true,
-            path_bar: true,
+            path_bar: false,
             fda_dismissed: false,
             type_action: None,
             key_bindings: HashMap::new(),
@@ -200,6 +200,17 @@ pub struct Settings {
     pub data: SettingsData,
     path: PathBuf,
     save_task: Option<Task<()>>,
+}
+
+/// Replace the settings file atomically (write a temporary, then rename).
+fn write_file(path: &std::path::Path, json: &[u8]) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
 }
 
 #[derive(Clone)]
@@ -241,13 +252,8 @@ impl Settings {
             cx.background_executor().timer(Duration::from_millis(250)).await;
             let Ok(json) = this.read_with(cx, |s, _| serde_json::to_vec_pretty(&s.data)) else { return };
             if let Ok(json) = json {
-                if let Some(dir) = path.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                let tmp = path.with_extension("json.tmp");
-                if std::fs::write(&tmp, json).is_ok() {
-                    let _ = std::fs::rename(&tmp, &path);
-                }
+                // The disk write happens off the UI thread.
+                cx.background_executor().spawn(async move { write_file(&path, &json) }).await;
             }
         }));
     }
@@ -257,13 +263,7 @@ impl Settings {
         let e = Settings::entity(cx);
         let s = e.read(cx);
         if let Ok(json) = serde_json::to_vec_pretty(&s.data) {
-            if let Some(dir) = s.path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let tmp = s.path.with_extension("json.tmp");
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(&tmp, &s.path);
-            }
+            write_file(&s.path, &json);
         }
     }
 

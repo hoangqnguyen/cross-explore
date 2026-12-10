@@ -2,6 +2,7 @@
 
 pub mod access_banner;
 pub mod address_bar;
+pub mod chrome;
 pub mod columns;
 pub mod command_bar;
 pub mod compare;

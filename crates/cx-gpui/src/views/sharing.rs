@@ -255,6 +255,11 @@ pub fn share_of(uri: &str, status: Option<&PeerStatus>) -> Option<Share> {
 
 /// Whether the local folder at `uri` is shared (for marking rows).
 #[allow(dead_code)]
+/// Whether this device shares any folder (rows skip `is_shared` otherwise).
+pub fn has_shares(cx: &App) -> bool {
+    AppState::get(cx).devices.read(cx).peer.as_ref().is_some_and(|p| !p.shares.is_empty())
+}
+
 pub fn is_shared(uri: &str, cx: &App) -> bool {
     let d = AppState::get(cx).devices.read(cx);
     d.peer.as_ref().is_some_and(|p| !p.shares.is_empty()) && share_of(uri, d.peer.as_ref()).is_some()
@@ -1201,8 +1206,9 @@ pub fn render(list: &mut FileList, window: &mut Window, cx: &mut Context<FileLis
         })
         .drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(with_alpha(t.accent_soft, 0.85)).rounded(px(8.)))
         .on_drop(|files: &DraggedFiles, w, cx| {
-            for u in files.uris.iter().filter(|u| u.starts_with("file://")) {
-                crate::dialogs::share::show(u.clone(), w, cx);
+            let uris: Vec<String> = files.files(cx).uris.iter().filter(|u| u.starts_with("file://")).cloned().collect();
+            for u in uris {
+                crate::dialogs::share::show(u, w, cx);
             }
         });
 

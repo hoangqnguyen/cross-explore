@@ -128,21 +128,23 @@ pub fn render(window: &mut Window, cx: &mut App) -> AnyElement {
 fn body(loader: &Entity<Loader>, _window: &mut Window, cx: &mut App) -> AnyElement {
     let t = *Theme::get(cx);
     let w = ws(cx);
-    let (tab_id, entry, uri, sel, where_, folder) = {
+    let (tab_id, entry, uri, sel, where_, folder, around) = {
         let w = w.read(cx);
         let tab = w.active_tab(cx);
         let sel = tab.selected_entries(cx);
         let entry = tab.cursor_entry(cx).or_else(|| (sel.len() == 1).then(|| sel[0].clone()));
         let uri = entry.as_ref().map(|e| tab.uri_of(e, cx));
+        // The rows around it, loaded ahead so the next step shows at once.
+        let around = entry.as_ref().map(|e| preview::neighbors(&tab.visible(cx), tab.index_of(e.key(), cx), |r| tab.uri_of(r, cx))).unwrap_or_default();
         let where_ = entry.as_ref().map(|e| uri_to_path(&e.parent.clone().unwrap_or_else(|| tab.dir_uri(cx))));
         let src = tab.source(cx);
         let folder = src.info.as_ref().map(|i| (i.name.clone(), i.local && src.kind == crate::folder::SourceKind::Folder, tab.visible(cx).len(), tab.dir_uri(cx)));
-        (tab.id, entry, uri, sel, where_, folder)
+        (tab.id, entry, uri, sel, where_, folder, around)
     };
 
     if let (Some(item), Some(uri)) = (entry, uri) {
         let e = item.entry.clone();
-        loader.update(cx, |l, cx| l.want(&uri, &e, false, cx));
+        loader.update(cx, |l, cx| l.want(&uri, &e, around, false, cx));
         let (try_as, tags, media) = {
             let l = loader.read(cx);
             (l.try_as.clone(), l.tags.clone(), l.media.clone())

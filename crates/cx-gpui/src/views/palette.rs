@@ -13,7 +13,7 @@ use crate::theme::Theme;
 use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::views::sidebar::TAG_COLORS;
 use crate::workspace::ws;
-use gpui::{
+use gpui::{AnimationExt, 
     div, prelude::*, px, App, Context, Entity, FocusHandle, FontWeight, HighlightStyle, MouseButton, ScrollHandle, SharedString, StyledText, Subscription,
     Window,
 };
@@ -333,7 +333,7 @@ impl Render for Palette {
                     .items_center()
                     .gap(px(10.))
                     .w_full()
-                    .h(px(36.))
+                    .h(px(32.))
                     .px(px(10.))
                     .rounded(px(6.))
                     .cursor_pointer()
@@ -413,8 +413,7 @@ impl Render for Palette {
                                 .p(px(6.))
                                 .children(rows)
                                 .when(empty, |d| d.child(div().p(px(20.)).flex().justify_center().text_color(t.text3).child("No matches"))),
-                        ),
-                ),
+                        ).with_animation("palette-pop", crate::ui::pop_in(), |el, d| el.opacity(d).mt(px(-6. * (1. - d))))),
             )
     }
 }

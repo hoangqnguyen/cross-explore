@@ -158,8 +158,18 @@ impl Thumbnailer {
                 let p = path.to_path_buf();
                 // The permit moves into the worker: if this future is dropped
                 // the decode still counts against the limit until it ends.
+                let jpeg = matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif");
                 match blocking(move || {
                     let _permit = permit;
+                    // ImageIO decodes a JPEG at reduced scale, about three
+                    // times faster than a full decode for a large photo.
+                    #[cfg(target_os = "macos")]
+                    if jpeg {
+                        if let Ok(t) = crate::os::image_io(&p, size) {
+                            return Ok(t);
+                        }
+                    }
+                    let _ = jpeg;
                     image_thumb::from_path(&p, size)
                 })
                 .await
@@ -245,5 +255,39 @@ mod tests {
         }
         assert_eq!(*order.lock().unwrap(), [1, 0]);
         assert_eq!(gate.state.lock().unwrap().free, 1);
+    }
+}
+
+/// Benchmark, run by hand: `CX_BENCH_FILES=a.jpg:b.png cargo test --release
+/// -p cx-thumbs bench_generators -- --ignored --nocapture` prints how long
+/// each generator takes per file and size.
+#[cfg(test)]
+mod bench {
+    use std::time::Instant;
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn bench_generators() {
+        let Ok(files) = std::env::var("CX_BENCH_FILES") else { return };
+        for f in files.split(':') {
+            let p = std::path::PathBuf::from(f);
+            let ext = crate::extension(f);
+            for size in [256u32, 640, 2048] {
+                if super::image_thumb::is_decodable(&ext) {
+                    let t = Instant::now();
+                    let r = super::image_thumb::from_path(&p, size);
+                    println!("{f} @{size}: image crate {:?} ({:?})", t.elapsed(), r.map(|c| (c.width, c.height, c.bytes.len())).map_err(|e| e.to_string()));
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let t = Instant::now();
+                    let r = crate::os::image_io(&p, size);
+                    println!("{f} @{size}: imageio {:?} ({:?})", t.elapsed(), r.map(|c| (c.width, c.height, c.bytes.len())).map_err(|e| e.to_string()));
+                }
+                let t = Instant::now();
+                let r = crate::os::thumbnail(p.clone(), size, crate::os::Want::Thumbnail).await;
+                println!("{f} @{size}: os {:?} ({:?})", t.elapsed(), r.map(|c| (c.width, c.height, c.bytes.len())).map_err(|e| e.to_string()));
+            }
+        }
     }
 }

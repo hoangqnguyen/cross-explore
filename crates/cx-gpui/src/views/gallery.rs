@@ -56,7 +56,7 @@ pub fn render(list: &mut FileList, window: &mut Window, cx: &mut Context<FileLis
         let is_cursor = cursor.as_deref() == Some(row.key());
         let e = &row.entry;
         let uri = list.with_tab(cx, |tab, _| tab.uri_of(&row, cx));
-        let payload = list.drag_payload(&row, cx);
+        let payload = list.drag_payload(&row);
         let picture = thumb(&e.name, e.is_dir, e.executable, e.modified, &uri, 64., Fit::Cover, 0.78, viewer, window, cx);
         let (r1, r2) = (row.clone(), row.clone());
         let is_dir = e.is_dir;
@@ -77,7 +77,7 @@ pub fn render(list: &mut FileList, window: &mut Window, cx: &mut Context<FileLis
                 .when(bg == gpui::transparent_black(), |d| d.hover(|s| s.bg(t.hover)))
                 .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev, w, cx| this.row_mouse_down(&r1, ev, w, cx)))
                 .on_click(cx.listener(move |this, ev, w, cx| this.click_row(&r2, ev, w, cx)))
-                .on_drag(payload, move |d, _, _, cx| cx.new(|_| DragPreview(d.clone()))).external_drag_payload(|d: &DraggedFiles, _, _| crate::views::file_list::external_payload(d))
+                .on_drag(payload, move |d, _, _, cx| cx.new(|_| DragPreview(d.clone()))).external_drag_payload(|d: &DraggedFiles, _, cx| crate::views::file_list::external_payload(d, cx))
                 .when(is_dir, |d| {
                     d.drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(t.accent_soft))
                         .on_drop(move |files: &DraggedFiles, w, cx| drop_files(files, uri.clone(), w, cx))

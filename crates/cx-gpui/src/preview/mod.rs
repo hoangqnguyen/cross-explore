@@ -1,10 +1,11 @@
 //! Rendering a file for the preview pane and Quick Look: a port of
 //! Preview.svelte and previewKinds.ts. A [`Loader`] follows the item on
-//! show (waiting for the cursor to settle), fetches what the item's kind
-//! needs from the engine (text, a thumbnail, a folder listing, media facts,
-//! tags) and [`content`] draws it.
+//! show, gets what the item's kind needs (text, a picture, a folder
+//! listing, media facts) through the cache in [`load`], loads the
+//! neighbors ahead, and [`content`] draws it.
 
 pub mod code;
+pub mod load;
 pub mod markdown;
 
 use crate::backend;
@@ -14,20 +15,21 @@ use crate::icons::{icon, Icon};
 use crate::settings::Settings;
 use crate::sizes::Sizes;
 use crate::theme::{with_alpha, Theme};
+use crate::timings::{self, Trace};
 use crate::workspace::is_archive;
 use code::CodeDoc;
 use cx_core::Entry;
-use cx_engine::ListEvent;
 use cx_thumbs::MediaInfo;
-use futures::future::LocalBoxFuture;
-use futures::FutureExt;
 use gpui::{
-    div, img, prelude::*, px, AnyElement, App, Context, Entity, Image, ImageFormat, ObjectFit, ScrollHandle, StyledImage, Subscription, Task, UniformListScrollHandle,
+    div, img, prelude::*, px, AnyElement, App, Context, Entity, ObjectFit, RenderImage, ScrollHandle, StyledImage, Subscription, Task, UniformListScrollHandle,
 };
+use load::{Loaded, Spec};
 use markdown::MdDoc;
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How a file is previewed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -138,7 +140,9 @@ pub fn kind_of(e: &Entry, try_as: Option<&str>, cx: &App) -> Kind {
 /// A picture to draw.
 #[derive(Clone)]
 pub enum Pic {
-    Bytes(Arc<Image>),
+    /// Decoded already: paints in the frame it is shown.
+    Ready(Arc<RenderImage>),
+    /// A local file GPUI decodes itself (an animated GIF in Quick Look).
     Path(PathBuf),
 }
 
@@ -151,7 +155,7 @@ pub enum Content {
     Markdown(Arc<MdDoc>, bool),
     Image(Pic),
     /// A still for a video, PDF, document or font (from the system's thumbnailer).
-    Poster(Arc<Image>),
+    Poster(Arc<RenderImage>),
     Listing(Arc<Vec<Entry>>),
     /// Loading failed (the message is shown in Quick Look).
     Failed(String),
@@ -159,8 +163,13 @@ pub enum Content {
     Icon,
 }
 
+/// How long the previous item's preview may stay up while the next one
+/// loads (instead of flashing blank); after that the stage clears.
+const KEEP_STALE: Duration = Duration::from_millis(250);
+
 /// Loads (and keeps) what one preview site shows. One per site: the pane
-/// and Quick Look each hold their own.
+/// and Quick Look each hold their own; what they load is shared through
+/// the cache in [`load`].
 pub struct Loader {
     key: String,
     uri: String,
@@ -168,21 +177,27 @@ pub struct Loader {
     pub try_as: Option<String>,
     pub kind: Kind,
     pub content: Content,
+    /// The kind `content` was made for: while the next item loads, the
+    /// previous one's preview stays up a moment.
+    shown_kind: Kind,
+    /// `content` is the previous item's, or a smaller stand-in for this one.
+    stale: bool,
     pub media: Option<MediaInfo>,
     pub tags: Vec<String>,
     task: Option<Task<()>>,
+    tags_task: Option<Task<()>>,
+    clear_task: Option<Task<()>>,
+    prefetch_task: Option<Task<()>>,
+    /// Items next to this one (URI and entry), loaded ahead once it is shown.
+    neighbors: Vec<(String, Entry)>,
+    /// When the item last changed: a cursor moving fast (a held arrow key)
+    /// waits for it to settle before loading; a single step loads at once.
+    last_change: Option<Instant>,
     pub scroll: ScrollHandle,
     pub code_scroll: UniformListScrollHandle,
+    pub md_list: gpui::ListState,
     _sizes: Option<Subscription>,
-}
-
-fn image_format(mime: &str) -> ImageFormat {
-    match mime {
-        "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
-        "image/gif" => ImageFormat::Gif,
-        "image/webp" => ImageFormat::Webp,
-        _ => ImageFormat::Png,
-    }
+    trace: Rc<RefCell<Option<Trace>>>,
 }
 
 impl Loader {
@@ -195,12 +210,21 @@ impl Loader {
             try_as: None,
             kind: Kind::Other,
             content: Content::Icon,
+            shown_kind: Kind::Other,
+            stale: false,
             media: None,
             tags: vec![],
             task: None,
+            tags_task: None,
+            clear_task: None,
+            prefetch_task: None,
+            neighbors: vec![],
+            last_change: None,
             scroll: ScrollHandle::new(),
             code_scroll: UniformListScrollHandle::new(),
+            md_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(0.)),
             _sizes: sub,
+            trace: Default::default(),
         }
     }
 
@@ -210,150 +234,189 @@ impl Loader {
         cx.notify();
     }
 
-    /// Show `entry` at `uri`. Cheap when nothing changed; otherwise resets
-    /// and loads after the preview delay (at once when `large`).
-    pub fn want(&mut self, uri: &str, entry: &Entry, large: bool, cx: &mut Context<Self>) {
+    /// Show `entry` at `uri`, and load `neighbors` (the items around it)
+    /// ahead once it is up. Cheap when nothing changed. A cached preview
+    /// shows at once; otherwise it loads at once if the cursor was resting,
+    /// after the preview delay if it is moving fast (`large`: never waits).
+    pub fn want(&mut self, uri: &str, entry: &Entry, neighbors: Vec<(String, Entry)>, large: bool, cx: &mut Context<Self>) {
         if uri != self.uri {
             self.uri = uri.to_string();
             self.try_as = None;
         }
-        let s = Settings::get(cx);
-        let kind = kind_of(entry, self.try_as.as_deref(), cx);
-        let key = format!(
-            "{uri}|{:?}|{}|{kind:?}|{}|{}|{}|{}|{large}",
-            entry.modified, entry.size, s.preview_text_kb, s.preview_markdown, s.preview_folders, s.show_hidden
-        );
-        if key == self.key {
+        self.neighbors = neighbors;
+        let spec = Spec::new(uri, entry, self.try_as.as_deref(), large, cx);
+        if spec.key == self.key {
             return;
         }
-        self.key = key;
-        self.kind = kind;
+        let now = Instant::now();
+        let delay = Duration::from_millis(if large { 0 } else { Settings::get(cx).preview_delay_ms as u64 });
+        let settled = self.last_change.is_none_or(|t| now.duration_since(t) >= delay);
+        self.last_change = Some(now);
+        self.key = spec.key.clone();
+        self.kind = spec.kind;
         self.media = None;
         self.tags = vec![];
-        self.scroll = ScrollHandle::new();
-        self.code_scroll = UniformListScrollHandle::new();
-        let delay = if large { 0 } else { s.preview_delay_ms as u64 };
-        let text_max = if large { 1024 * 1024 } else { s.preview_text_kb.max(1) as usize * 1024 };
-        let markdown = s.preview_markdown;
-        let folders = s.preview_folders;
-        let show_hidden = s.show_hidden;
-        let ext = ext_of(&entry.name);
-        let local = local_path(uri);
-
-        // A local image Quick Look can draw itself, at full size.
-        if large && kind == Kind::Image && local.is_some() && gpui::Img::extensions().contains(&ext.as_str()) {
-            self.content = Content::Image(Pic::Path(local.clone().unwrap()));
-        } else {
-            self.content = match kind {
-                Kind::Audio | Kind::Other => Content::Icon,
-                Kind::Folder | Kind::Archive if !folders => Content::Icon,
-                _ => Content::Pending,
-            };
+        self.task = None;
+        self.clear_task = None;
+        self.prefetch_task = None;
+        if timings::enabled() {
+            *self.trace.borrow_mut() = Some(Trace::new(format!("{}{} ({:?})", if large { "QL " } else { "" }, entry.name, spec.kind)));
         }
-        let needs_content = matches!(self.content, Content::Pending);
-        let wants_media = kind == Kind::Image;
-        let name = entry.name.clone();
-        let uri = uri.to_string();
-        self.task = Some(cx.spawn(async move |this, cx| {
-            if delay > 0 {
-                cx.background_executor().timer(Duration::from_millis(delay)).await;
-            }
-            let (content_fut, media_fut, tags_fut) = cx.update(|cx| {
-                let content_fut: Option<LocalBoxFuture<'static, Content>> =
-                    needs_content.then(|| load(kind, uri.clone(), name, ext, text_max, markdown, show_hidden, large, cx));
-                let u = uri.clone();
-                let media_fut = wants_media.then(|| backend::run(cx, move |e| async move { e.media_info(&u).await.ok() }).boxed_local());
-                let u = uri.clone();
-                let tags_fut = (!large).then(|| backend::blocking(cx, move |e| e.tags.get(&u)).boxed_local());
-                (content_fut, media_fut, tags_fut)
-            });
-            if let Some(f) = tags_fut {
+
+        // Tags (the pane lists them): their own small query, not in the way.
+        self.tags_task = (!large).then(|| {
+            let u = uri.to_string();
+            let f = backend::blocking(cx, move |e| e.tags.get(&u));
+            cx.spawn(async move |this, cx| {
                 let tags = f.await;
                 let _ = this.update(cx, |l, cx| {
-                    l.tags = tags;
-                    cx.notify();
+                    if l.tags != tags {
+                        l.tags = tags;
+                        cx.notify();
+                    }
                 });
+            })
+        });
+
+        if let Some(c) = spec.immediate() {
+            self.show(Loaded { content: c, media: None, engine: Duration::ZERO, decode: Duration::ZERO }, spec.kind, cx);
+            self.note("immediate");
+            self.start_prefetch(large, cx);
+            return;
+        }
+        if let Some(l) = load::cached(&spec.key, cx) {
+            self.show(l, spec.kind, cx);
+            self.note("cache");
+            self.start_prefetch(large, cx);
+            return;
+        }
+
+        // Meanwhile: a smaller picture of this item if one is around (the
+        // other preview site's, or the icon view's thumbnail), else the
+        // previous item's preview for a moment.
+        let stand_in = load::cached(&spec.sibling_key(), cx)
+            .and_then(|l| l.content.picture())
+            .or_else(|| matches!(spec.kind, Kind::Image | Kind::Video | Kind::Pdf | Kind::Office | Kind::Font).then(|| crate::thumbs::peek(uri, entry.modified, cx).map(|p| p.image)).flatten());
+        match stand_in {
+            Some(p) => {
+                self.content = if spec.kind == Kind::Image { Content::Image(Pic::Ready(p)) } else { Content::Poster(p) };
+                self.shown_kind = spec.kind;
+                self.stale = true;
             }
-            if let Some(f) = content_fut {
-                let c = f.await;
-                let _ = this.update(cx, |l, cx| {
-                    l.content = c;
-                    cx.notify();
-                });
+            None if matches!(self.content, Content::Pending) => {}
+            None => {
+                self.stale = true;
+                self.clear_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(KEEP_STALE).await;
+                    let _ = this.update(cx, |l, cx| {
+                        if l.stale {
+                            l.content = Content::Pending;
+                            l.shown_kind = l.kind;
+                            cx.notify();
+                        }
+                    });
+                }));
             }
-            if let Some(f) = media_fut {
-                let m = f.await;
-                let _ = this.update(cx, |l, cx| {
-                    l.media = m;
-                    cx.notify();
-                });
+        }
+
+        let wait = if settled { Duration::ZERO } else { delay };
+        let trace = self.trace.clone();
+        let kind = spec.kind;
+        self.task = Some(cx.spawn(async move |this, cx| {
+            if !wait.is_zero() {
+                cx.background_executor().timer(wait).await;
+                if let Some(t) = trace.borrow_mut().as_mut() {
+                    t.stage("delay");
+                }
+            }
+            let fut = cx.update(|cx| load::fetch(&spec, cx));
+            let loaded = fut.await;
+            if let Some(t) = trace.borrow_mut().as_mut() {
+                t.stage("fetch");
+                t.note("engine", loaded.engine);
+                t.note("decode", loaded.decode);
+            }
+            let _ = this.update(cx, |l, cx| {
+                l.show(loaded, kind, cx);
+                l.start_prefetch(large, cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    fn show(&mut self, l: Loaded, kind: Kind, cx: &mut Context<Self>) {
+        self.content = l.content;
+        self.shown_kind = kind;
+        self.media = l.media;
+        self.stale = false;
+        self.clear_task = None;
+        self.scroll = ScrollHandle::new();
+        self.code_scroll = UniformListScrollHandle::new();
+        if let Content::Markdown(doc, _) = &self.content {
+            self.md_list = markdown::list_state(doc);
+        }
+        cx.notify();
+    }
+
+    fn note(&self, stage: &'static str) {
+        if let Some(t) = self.trace.borrow_mut().as_mut() {
+            t.stage(stage);
+        }
+    }
+
+    /// Load the neighbors into the cache, one after another, so stepping to
+    /// one shows it at once. Dropped (unstarted ones skipped) when the item changes.
+    fn start_prefetch(&mut self, large: bool, cx: &mut Context<Self>) {
+        if timings::no_cache() {
+            return;
+        }
+        let specs: Vec<Spec> = self
+            .neighbors
+            .iter()
+            .take(if large { 2 } else { 4 })
+            // Local files only: ahead of time, a remote picture would be a
+            // download the user may never look at.
+            .filter(|(u, _)| u.starts_with("file://"))
+            .map(|(u, e)| Spec::new(u, e, None, large, cx))
+            .filter(|s| s.immediate().is_none())
+            .collect();
+        if specs.is_empty() {
+            return;
+        }
+        self.prefetch_task = Some(cx.spawn(async move |_, cx| {
+            for spec in specs {
+                let fut = cx.update(|cx| (!load::known(&spec.key, cx)).then(|| load::fetch(&spec, cx)));
+                if let Some(f) = fut {
+                    f.await;
+                }
             }
         }));
     }
 }
 
+impl Content {
+    /// The picture shown, if this is one.
+    fn picture(&self) -> Option<Arc<RenderImage>> {
+        match self {
+            Content::Image(Pic::Ready(p)) | Content::Poster(p) => Some(p.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// The items around `index` in `rows`, nearest first, to load ahead.
+pub fn neighbors(rows: &[crate::folder::ItemRef], index: Option<usize>, uri_of: impl Fn(&crate::folder::ItemRef) -> String) -> Vec<(String, Entry)> {
+    let Some(i) = index else { return vec![] };
+    [i as isize + 1, i as isize - 1, i as isize + 2, i as isize - 2]
+        .into_iter()
+        .filter_map(|j| usize::try_from(j).ok().and_then(|j| rows.get(j)))
+        .map(|r| (uri_of(r), r.entry.clone()))
+        .collect()
+}
+
 /// A local path for a `file://` URI.
 pub fn local_path(uri: &str) -> Option<PathBuf> {
     uri.starts_with("file://").then(|| PathBuf::from(crate::format::uri_to_path(uri)))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn load(kind: Kind, uri: String, name: String, ext: String, text_max: usize, markdown: bool, show_hidden: bool, large: bool, cx: &App) -> LocalBoxFuture<'static, Content> {
-    match kind {
-        Kind::Text | Kind::Html => {
-            let is_md = markdown && kind == Kind::Text && (ext == "md" || ext == "markdown");
-            backend::run(cx, move |e| async move {
-                match e.preview_text(&uri, text_max).await {
-                    Ok(t) if is_md => Content::Markdown(Arc::new(markdown::parse(&t.text)), t.truncated),
-                    Ok(t) => {
-                        let lang = if !ext.is_empty() { ext } else { t.language.clone().unwrap_or_else(|| name.to_lowercase()) };
-                        Content::Code(Arc::new(code::build(&t.text, &lang)), t.truncated)
-                    }
-                    Err(_) => Content::Failed("No preview available".into()),
-                }
-            })
-            .boxed_local()
-        }
-        Kind::Folder | Kind::Archive => {
-            let target = if kind == Kind::Archive { format!("archive://{uri}!/") } else { uri };
-            backend::run(cx, move |e| async move {
-                let mut list: Vec<Entry> = Vec::new();
-                let r = e
-                    .list_dir(&target, |ev| {
-                        if let ListEvent::Batch { entries } = ev {
-                            list.extend(entries.into_iter().filter(|x| show_hidden || !x.hidden));
-                        }
-                        true
-                    })
-                    .await;
-                if r.is_err() {
-                    list.clear();
-                }
-                list.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-                Content::Listing(Arc::new(list))
-            })
-            .boxed_local()
-        }
-        Kind::Image | Kind::Video | Kind::Pdf | Kind::Office | Kind::Font => {
-            let size = if large { 2048 } else { 640 };
-            backend::run(cx, move |e| async move {
-                match e.thumbnail(&uri, size).await {
-                    Ok(t) => {
-                        let img = Arc::new(Image::from_bytes(image_format(t.mime), t.bytes));
-                        if kind == Kind::Image {
-                            Content::Image(Pic::Bytes(img))
-                        } else {
-                            Content::Poster(img)
-                        }
-                    }
-                    Err(err) if kind == Kind::Image => Content::Failed(backend::error_text(&err)),
-                    Err(_) => Content::Icon,
-                }
-            })
-            .boxed_local()
-        }
-        Kind::Audio | Kind::Other => async { Content::Icon }.boxed_local(),
-    }
 }
 
 /// Whether the way shown is one the user picked (not the file type's own).
@@ -363,7 +426,7 @@ pub fn picked(kind: Kind, e: &Entry) -> bool {
 
 fn pic_element(p: &Pic) -> gpui::Img {
     match p {
-        Pic::Bytes(i) => img(i.clone()),
+        Pic::Ready(i) => img(i.clone()),
         Pic::Path(path) => img(path.clone()),
     }
 }
@@ -409,7 +472,7 @@ pub fn content(loader: &Entity<Loader>, e: &Entry, uri: &str, large: bool, cx: &
         })
     };
     let open_uri = uri.to_string();
-    let inner: AnyElement = match (&l.content, kind) {
+    let inner: AnyElement = match (&l.content, l.shown_kind) {
         (Content::Image(p), _) => {
             let (name, dir, exe) = (e.name.clone(), e.is_dir, e.executable);
             let big = large;
@@ -456,7 +519,7 @@ pub fn content(loader: &Entity<Loader>, e: &Entry, uri: &str, large: bool, cx: &
         (Content::Markdown(doc, truncated), _) => div()
             .relative()
             .size_full()
-            .child(markdown::view(if large { "ql-md" } else { "pane-md" }, doc.clone(), &l.scroll, cx))
+            .child(markdown::view(doc.clone(), &l.md_list, cx))
             .children(note(*truncated))
             .into_any_element(),
         (Content::Listing(list), _) => {
@@ -518,7 +581,40 @@ pub fn content(loader: &Entity<Loader>, e: &Entry, uri: &str, large: bool, cx: &
         }
         (Content::Icon, _) => fallback(e, large, None, cx),
     };
-    div().relative().size_full().min_h_0().flex().items_center().justify_center().overflow_hidden().child(inner).into_any_element()
+    // CX_GPUI_TIMINGS: note when this item's preview (or a stand-in for it) first paints.
+    let shown = !matches!(l.content, Content::Pending);
+    let stale = l.stale;
+    let trace = l.trace.clone();
+    let watch = shown && trace.borrow().as_ref().is_some_and(|t| !t.painted);
+    div()
+        .relative()
+        .size_full()
+        .min_h_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .child(inner)
+        .when(watch, |d| {
+            d.child(
+                gpui::canvas(
+                    |_, _, _| {},
+                    move |_, _, _, _| {
+                        if let Some(t) = trace.borrow_mut().as_mut() {
+                            if stale {
+                                t.interim("previous / smaller picture painted");
+                            } else {
+                                t.stage("paint");
+                                t.finish("painted");
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .size_0(),
+            )
+        })
+        .into_any_element()
 }
 
 /// Facts about a picture for the info list: (label, value).

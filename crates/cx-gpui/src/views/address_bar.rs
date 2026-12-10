@@ -24,6 +24,8 @@ pub struct AddressBar {
     picked: Option<usize>,
     listed: Option<(String, Vec<(String, bool)>)>,
     complete_task: Option<Task<()>>,
+    /// Width the breadcrumb had last frame: decides how many crumbs fit.
+    crumbs_w: f32,
     _subs: Vec<Subscription>,
 }
 
@@ -134,7 +136,7 @@ impl AddressBar {
             }),
             cx.observe(&ws(cx), |_, _, cx| cx.notify()),
         ];
-        AddressBar { pane, editing: false, path, filter, suggestions: vec![], picked: None, listed: None, complete_task: None, _subs: subs }
+        AddressBar { pane, editing: false, path, filter, suggestions: vec![], picked: None, listed: None, complete_task: None, crumbs_w: 0., _subs: subs }
     }
 
     pub fn edit_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -387,11 +389,88 @@ impl Render for AddressBar {
                 .items_center()
                 .h_full()
                 .px(px(4.))
-                .overflow_x_scroll()
+                .overflow_hidden()
                 .cursor_text()
                 .tooltip(tooltip(format!("Click to type a path ({})", shortcut("nav.editPath", cx).unwrap_or_default())))
                 .on_click(cx.listener(|this, _, w, cx| this.edit_path(w, cx)));
+            // A deep path keeps its first crumb and its last three; the ones
+            // between fold into "…", which lists them.
+            // Estimate each crumb's width and keep as many trailing crumbs as fit
+            // (always the first and the current one).
+            let est = |c: &cx_core::location::Crumb| c.label.chars().count() as f32 * 7.3 + 12. + 18. + if c.icon == "folder" || c.icon == "share" { 0. } else { 19. };
+            let avail = if self.crumbs_w > 0. { self.crumbs_w - 8. } else { f32::MAX };
+            let n = crumbs.len();
+            let mut keep_from = 1;
+            if n > 2 {
+                let mut used = est(&crumbs[0]) + est(&crumbs[n - 1]);
+                keep_from = n - 1;
+                while keep_from > 1 && used + est(&crumbs[keep_from - 1]) + if keep_from - 1 > 1 { 34. } else { 0. } <= avail {
+                    used += est(&crumbs[keep_from - 1]);
+                    keep_from -= 1;
+                }
+            }
+            let hidden: Vec<(String, String)> = crumbs[1..keep_from.max(1)].iter().map(|c| (c.uri.clone(), c.label.to_string())).collect();
+            let weak = cx.entity().downgrade();
+            row = row.child(
+                gpui::canvas(
+                    move |bounds, _, cx| {
+                        let w = f32::from(bounds.size.width);
+                        if let Some(e) = weak.upgrade() {
+                            e.update(cx, |a, cx| {
+                                if (a.crumbs_w - w).abs() > 1. {
+                                    a.crumbs_w = w;
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
             for (i, c) in crumbs.iter().enumerate() {
+                if !hidden.is_empty() && i >= 1 && i < keep_from {
+                    if i == 1 {
+                        let list = hidden.clone();
+                        row = row
+                            .child(div().flex_none().px(px(2.)).child(icon(Icon::ChevronRight, px(12.), t.text3)))
+                            .child(
+                                div()
+                                    .id("crumb-more")
+                                    .flex_none()
+                                    .h(px(24.))
+                                    .px(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .text_color(t.text2)
+                                    .hover(|s| s.bg(t.hover))
+                                    .cursor_pointer()
+                                    .child("…")
+                                    .on_click(cx.listener(move |_, e: &gpui::ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        let items = list
+                                            .iter()
+                                            .map(|(u, label)| {
+                                                let u = u.clone();
+                                                crate::state::MenuItem::new(label.clone(), move |_, cx| {
+                                                    let u = u.clone();
+                                                    ws(cx).update(cx, |w, cx| {
+                                                        let id = w.panes[pane].active;
+                                                        w.navigate(id, &u, None, cx)
+                                                    })
+                                                })
+                                                .icon(Icon::Folder)
+                                            })
+                                            .collect();
+                                        let pos = e.position();
+                                        crate::state::open_menu(cx, items, point(pos.x - px(8.), pos.y + px(14.)));
+                                    })),
+                            );
+                    }
+                    continue;
+                }
                 if i > 0 {
                     let parent = crumbs[i - 1].uri.clone();
                     row = row.child(
@@ -426,10 +505,12 @@ impl Render for AddressBar {
                     div()
                         .id(("crumb", i))
                         .flex()
-                        .flex_none()
+                        // The current folder keeps its name; the others give way when room runs out.
+                        .when(i == last, |d| d.flex_none())
+                        .when(i != last, |d| d.flex_shrink_1().min_w_0().overflow_hidden())
                         .items_center()
                         .gap(px(5.))
-                        .h(px(26.))
+                        .h(px(24.))
                         .px(px(6.))
                         .rounded(px(5.))
                         .text_color(if i == last { t.text } else { t.text2 })
@@ -437,7 +518,7 @@ impl Render for AddressBar {
                         .hover(|s| s.bg(t.hover))
                         .cursor_pointer()
                         .when_some(ic, |d, ic| d.child(icon(ic, px(14.), t.text2)))
-                        .child(c.label.clone())
+                        .child(div().min_w_0().truncate().child(c.label.clone()))
                         .on_click(cx.listener(move |_, _, _, cx| {
                             cx.stop_propagation();
                             let u = uri.clone();

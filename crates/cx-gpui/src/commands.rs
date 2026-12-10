@@ -79,16 +79,16 @@ fn no(_: &App) -> bool {
 
 // ---- conditions ----
 
-fn tab_targets(cx: &App) -> usize {
+fn tab_targets(cap: usize, cx: &App) -> usize {
     let w = ws(cx);
     let w = w.read(cx);
-    w.active_tab(cx).targets(cx).len()
+    w.active_tab(cx).target_count(cap, cx)
 }
 fn has_targets(cx: &App) -> bool {
-    tab_targets(cx) > 0
+    tab_targets(1, cx) > 0
 }
 fn one_target(cx: &App) -> bool {
-    tab_targets(cx) == 1
+    tab_targets(2, cx) == 1
 }
 fn writable(cx: &App) -> bool {
     let w = ws(cx);
@@ -171,6 +171,14 @@ const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
     "Show in Explorer"
 } else {
     "Show in file manager"
+};
+
+const RESTORE_BROWSER_LABEL: &str = if cfg!(target_os = "macos") {
+    "Restore Finder as the default file browser"
+} else if cfg!(windows) {
+    "Restore File Explorer as the default file browser"
+} else {
+    "Restore the previous default file manager"
 };
 
 macro_rules! k {
@@ -379,6 +387,16 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd!("app.keymap", "Switch keyboard style (Finder / Explorer / Commander)", App, None, k!(), list: false, when: yes,
             run: |_, cx| { Settings::update(cx, |d| d.keymap = match d.keymap { Keymap::Finder => Keymap::Explorer, Keymap::Explorer => Keymap::Commander, Keymap::Commander => Keymap::Finder });
                 let l = Settings::get(cx).keymap.label(); toast(cx, format!("{l} keys")) }),
+        cmd!("app.makeDefaultBrowser", "Make Cross Explore the default file browser", App, Some(Icon::Folder), k!(), list: false, when: yes,
+            run: |_, cx| match crate::default_app::make_default() {
+                Ok(m) => toast(cx, m),
+                Err(e) => toast_error(cx, e),
+            }),
+        cmd!("app.restoreDefaultBrowser", RESTORE_BROWSER_LABEL, App, None, k!(), list: false, when: yes,
+            run: |_, cx| match crate::default_app::restore_system() {
+                Ok(m) => toast(cx, m),
+                Err(e) => toast_error(cx, e),
+            }),
         cmd!("app.saveWorkspace", "Save workspace…", App, None, k!(), list: false, when: yes,
             run: |_, cx| save_workspace(cx)),
         cmd!("app.newWindow", "New window", App, None, k!(all: ["Mod+N"]), list: false, when: yes,

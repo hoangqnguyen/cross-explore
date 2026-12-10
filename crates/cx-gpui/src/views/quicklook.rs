@@ -141,20 +141,23 @@ impl Render for QuickLookView {
             window.focus(&self.focus, cx);
         }
         let t = *Theme::get(cx);
-        let (item, uri, index, count, local) = {
+        let (item, uri, index, count, local, around) = {
             let w = ws(cx).read(cx);
             let tab = w.active_tab(cx);
             let item = current(tab, cx);
             let uri = item.as_ref().map(|e| tab.uri_of(e, cx));
             let index = item.as_ref().and_then(|e| tab.index_of(e.key(), cx));
             let local = tab.source(cx).info.as_ref().is_some_and(|i| i.local);
-            (item, uri, index, tab.visible(cx).len(), local)
+            let rows = tab.visible(cx);
+            // The items an arrow key goes to next, loaded ahead.
+            let around = preview::neighbors(&rows, index, |r| tab.uri_of(r, cx));
+            (item, uri, index, rows.len(), local, around)
         };
         let (Some(item), Some(uri)) = (item, uri) else {
             return div().into_any_element();
         };
         let e = item.entry.clone();
-        self.loader.update(cx, |l, cx| l.want(&uri, &e, true, cx));
+        self.loader.update(cx, |l, cx| l.want(&uri, &e, around, true, cx));
         let media = self.loader.read(cx).media.clone();
 
         let mut sub = type_label(&e);

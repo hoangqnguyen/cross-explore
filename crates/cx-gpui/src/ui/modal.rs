@@ -5,7 +5,7 @@ use crate::state::close_dialog;
 use crate::theme::Theme;
 use crate::ui::text_input::{field, TextInput, TextInputEvent};
 use crate::ui::{button, ButtonKind};
-use gpui::{
+use gpui::{AnimationExt, 
     actions, div, prelude::*, px, AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyBinding, SharedString, Subscription, Window,
 };
 use std::rc::Rc;
@@ -78,8 +78,7 @@ pub fn modal_frame(
                             .rounded_b(px(12.))
                             .child(f),
                     )
-                }),
-        )
+                }).with_animation("modal-pop", crate::ui::pop_in(), |el, d| el.opacity(d).mt(px(6. * (1. - d)))))
 }
 
 /// A labeled form field.

@@ -8,6 +8,8 @@ use std::path::PathBuf;
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::image_io;
 
 #[cfg(windows)]
 mod win;

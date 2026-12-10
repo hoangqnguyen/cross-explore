@@ -109,6 +109,15 @@ fn recent_menu(id: String) -> Vec<MenuItem> {
     ]
 }
 
+/// The bar's height for a theme (the root lays it out before drawing it).
+pub fn height(t: &Theme) -> f32 {
+    if t.compact {
+        38.
+    } else {
+        42.
+    }
+}
+
 pub fn render(_window: &mut Window, cx: &mut App) -> AnyElement {
     let t = *Theme::get(cx);
     let (can_trash, view, listing) = {
@@ -146,9 +155,9 @@ pub fn render(_window: &mut Window, cx: &mut App) -> AnyElement {
         .flex_none()
         .items_center()
         .gap(px(2.))
-        .h(px(if t.compact { 40. } else { 46. }))
+        .h(px(height(&t)))
         .px(px(8.))
-        .bg(t.layer)
+        .bg(t.chrome)
         .border_b_1()
         .border_color(t.stroke)
         .child(

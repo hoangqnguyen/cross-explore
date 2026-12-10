@@ -67,6 +67,13 @@ pub struct Timing {
     pub count: usize,
 }
 
+/// What the listing task sends the UI while a folder lists.
+enum Listed {
+    Meta(LocationInfo, Capabilities),
+    /// All rows so far, sorted.
+    Rows(Arc<Vec<ItemRef>>),
+}
+
 /// How long a newly appeared row keeps its highlight.
 const FRESH_MS: u64 = 1600;
 
@@ -403,21 +410,44 @@ impl Source {
         self.buffer = Some(Vec::new());
         cx.notify();
 
-        let (tx, mut rx) = mpsc::unbounded::<ListEvent>();
+        // The engine's side sorts and merges the batches as they arrive, so
+        // the UI thread only swaps in finished snapshots (a 20k-entry folder
+        // costs tens of milliseconds of sorting).
+        let (tx, mut rx) = mpsc::unbounded::<Listed>();
         let uri = self.uri.clone();
-        let listing = backend::run(cx, move |e| async move {
-            e.list_dir(&uri, move |ev| tx.unbounded_send(ev).is_ok()).await
-        });
         let spec = self.sort;
         let t0 = Instant::now();
-        self.load_task = Some(cx.spawn(async move |this, cx| {
+        let listing = backend::run(cx, move |e| async move {
             let mut acc: Vec<ItemRef> = Vec::new();
-            let mut map: HashMap<String, ItemRef> = HashMap::new();
             let mut last_publish: Option<Instant> = None;
+            let r = e
+                .list_dir(&uri, |ev| match ev {
+                    ListEvent::Meta { info, capabilities } => tx.unbounded_send(Listed::Meta(info, capabilities)).is_ok(),
+                    ListEvent::Batch { entries } => {
+                        let mut batch: Vec<ItemRef> = entries.into_iter().map(|e| Arc::new(Item::new(e))).collect();
+                        batch.sort_by(|a, b| compare(spec, &a.entry, &b.entry));
+                        acc = merge_sorted(std::mem::take(&mut acc), batch, spec);
+                        // A first listing shows rows as they stream in (throttled);
+                        // a refresh swaps them in once, at the end.
+                        if !refresh && last_publish.is_none_or(|t| t.elapsed() > Duration::from_millis(60)) {
+                            last_publish = Some(Instant::now());
+                            return tx.unbounded_send(Listed::Rows(Arc::new(acc.clone()))).is_ok();
+                        }
+                        !tx.is_closed()
+                    }
+                    ListEvent::Done { .. } => true,
+                })
+                .await;
+            r.map(|_| {
+                let map: HashMap<String, ItemRef> = acc.iter().map(|i| (i.entry.name.clone(), i.clone())).collect();
+                (acc, map)
+            })
+        });
+        self.load_task = Some(cx.spawn(async move |this, cx| {
             let mut first_rows: Option<f64> = None;
             while let Some(ev) = rx.next().await {
                 match ev {
-                    ListEvent::Meta { info, capabilities } => {
+                    Listed::Meta(info, capabilities) => {
                         let _ = this.update(cx, |s, cx| {
                             if s.load_gen == gen {
                                 s.info = Some(info);
@@ -426,29 +456,17 @@ impl Source {
                             }
                         });
                     }
-                    ListEvent::Batch { entries } => {
-                        let mut batch: Vec<ItemRef> = entries.into_iter().map(|e| Arc::new(Item::new(e))).collect();
-                        batch.sort_by(|a, b| compare(spec, &a.entry, &b.entry));
-                        for i in &batch {
-                            map.insert(i.entry.name.clone(), i.clone());
-                        }
-                        acc = merge_sorted(std::mem::take(&mut acc), batch, spec);
-                        // A first listing shows rows as they stream in (throttled);
-                        // a refresh swaps them in once, at the end.
-                        if !refresh && last_publish.is_none_or(|t| t.elapsed() > Duration::from_millis(60)) {
-                            last_publish = Some(Instant::now());
-                            first_rows.get_or_insert(t0.elapsed().as_secs_f64() * 1e3);
-                            let snapshot = acc.clone();
-                            let _ = this.update(cx, |s, cx| {
-                                if s.load_gen == gen {
-                                    s.set_items(snapshot);
-                                    s.status = Status::Ready;
-                                    cx.notify();
-                                }
-                            });
-                        }
+                    Listed::Rows(snapshot) => {
+                        first_rows.get_or_insert(t0.elapsed().as_secs_f64() * 1e3);
+                        let _ = this.update(cx, |s, cx| {
+                            if s.load_gen == gen {
+                                s.items = snapshot;
+                                s.revision += 1;
+                                s.status = Status::Ready;
+                                cx.notify();
+                            }
+                        });
                     }
-                    ListEvent::Done { .. } => {}
                 }
             }
             let result = listing.await;
@@ -457,7 +475,7 @@ impl Source {
                     return;
                 }
                 match result {
-                    Ok(_) => {
+                    Ok((acc, map)) => {
                         let mut acc = acc;
                         if s.sort != spec {
                             let ns = s.sort;

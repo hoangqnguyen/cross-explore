@@ -29,6 +29,7 @@ pub fn find_apps(ext: String) -> Vec<AppInfo> {
 mod macos_apps {
     use super::AppInfo;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -101,15 +102,31 @@ mod macos_apps {
     /// Info.plists takes a while, so the list is reused for a few minutes
     /// (long enough for a burst of "Open With" menus, short enough to pick up
     /// newly installed apps).
+    /// A stale list is still returned at once (the menu opens on the UI
+    /// thread) while a background thread reads the apps again.
     fn index() -> Arc<Vec<(AppInfo, Vec<String>)>> {
         const FRESH: Duration = Duration::from_secs(300);
-        type Index = Arc<Vec<(AppInfo, Vec<String>)>>;
-        static CACHE: Mutex<Option<(Instant, Index)>> = Mutex::new(None);
-        if let Some((at, list)) = &*CACHE.lock().unwrap() {
-            if at.elapsed() < FRESH {
-                return list.clone();
+        static REFRESHING: AtomicBool = AtomicBool::new(false);
+        let cached = CACHE.lock().unwrap().clone();
+        match cached {
+            Some((at, list)) if at.elapsed() < FRESH => list,
+            Some((_, list)) => {
+                if !REFRESHING.swap(true, Ordering::SeqCst) {
+                    std::thread::spawn(|| {
+                        scan();
+                        REFRESHING.store(false, Ordering::SeqCst);
+                    });
+                }
+                list
             }
+            None => scan(),
         }
+    }
+
+    type Index = Arc<Vec<(AppInfo, Vec<String>)>>;
+    static CACHE: Mutex<Option<(Instant, Index)>> = Mutex::new(None);
+
+    fn scan() -> Index {
         let mut bundles = Vec::new();
         for r in roots() {
             bundles_in(&r, &mut bundles);

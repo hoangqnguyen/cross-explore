@@ -140,6 +140,11 @@ pub fn separator_v(cx: &App) -> Div {
     div().w(px(1.)).h(px(20.)).mx(px(4.)).bg(t.stroke_strong).flex_none()
 }
 
+/// The quick ease used when a menu, palette or dialog appears.
+pub fn pop_in() -> gpui::Animation {
+    gpui::Animation::new(std::time::Duration::from_millis(140)).with_easing(gpui::ease_out_quint())
+}
+
 /// A tooltip view.
 pub struct Tooltip {
     text: SharedString,

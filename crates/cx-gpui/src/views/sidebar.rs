@@ -117,18 +117,17 @@ fn render_row(r: Row, current: &str, expanded: &gpui::Entity<Expanded>, cx: &App
         .group("srow")
         .flex()
         .items_center()
-        .gap(px(9.))
-        .h(px(if t.compact { 26. } else { 30. }))
-        .pl(px(if r.indent { 30. } else { 10. }))
+        .gap(px(8.))
+        .h(px(if t.compact { 24. } else { 28. }))
+        .pl(px(if r.indent { 30. } else { 9. }))
         .pr(px(6.))
-        .rounded(px(5.))
+        .rounded(px(6.))
         .text_size(px(13.))
         .text_color(if r.dim { t.text3 } else { t.text })
-        .when(is_current, |d| d.bg(t.sel))
+        .when(is_current, |d| d.bg(t.pressed))
         .when(!is_current, |d| d.hover(|s| s.bg(t.hover)))
         .cursor_pointer()
         .relative()
-        .when(is_current, |d| d.child(div().absolute().left_0().top(px(8.)).bottom(px(8.)).w(px(3.)).rounded_full().bg(t.accent)))
         .when_some(r.title.clone(), |d, title| d.tooltip(tooltip(title)))
         .on_click(move |e, _, cx| go(&uri, e.modifiers().secondary(cx), cx))
         .on_mouse_down(MouseButton::Middle, move |_, _, cx| go(&uri2, true, cx))
@@ -145,7 +144,8 @@ fn render_row(r: Row, current: &str, expanded: &gpui::Entity<Expanded>, cx: &App
         })
         .child(
             div().flex_none().size(px(16.)).flex().items_center().justify_center().child(match r.icon {
-                RowIcon::Icon(i) => icon(i, px(16.), if is_current { t.accent } else { t.text2 }).into_any_element(),
+                // Tinted with the accent, as in Finder's sidebar.
+                RowIcon::Icon(i) => icon(i, px(16.), if r.dim { t.text3 } else { t.accent }).into_any_element(),
                 RowIcon::Dot(c) => div().size(px(10.)).rounded_full().bg(c).into_any_element(),
             }),
         )
@@ -179,7 +179,7 @@ fn render_row(r: Row, current: &str, expanded: &gpui::Entity<Expanded>, cx: &App
                     .rounded(px(4.))
                     .hover(|s| s.bg(t.pressed))
                     .child(icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }, px(11.), t.text3))
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         let k = key.clone();
                         exp.update(cx, |e, cx| {
@@ -187,7 +187,9 @@ fn render_row(r: Row, current: &str, expanded: &gpui::Entity<Expanded>, cx: &App
                                 e.0.insert(k);
                             }
                             cx.notify();
-                        })
+                        });
+                        // The sidebar is drawn cached; this state isn't one it observes.
+                        window.refresh();
                     }),
             )
         })
@@ -200,8 +202,9 @@ fn section(id: &'static str, title: &'static str, action: Option<(Icon, &'static
     div()
         .flex()
         .items_center()
-        .mt(px(10.))
-        .mb(px(2.))
+        .group("sidebar-section")
+        .mt(px(12.))
+        .mb(px(1.))
         .child(
             div()
                 .id(SharedString::from(format!("sec-{id}")))
@@ -209,16 +212,21 @@ fn section(id: &'static str, title: &'static str, action: Option<(Icon, &'static
                 .flex_1()
                 .items_center()
                 .gap(px(4.))
-                .px(px(8.))
+                .px(px(9.))
                 .py(px(3.))
                 .rounded(px(4.))
-                .text_size(px(11.5))
+                .text_size(px(11.))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(t.text3)
-                .hover(|s| s.text_color(t.text2))
                 .cursor_pointer()
-                .child(icon(if collapsed { Icon::ChevronRight } else { Icon::ChevronDown }, px(11.), t.text3))
                 .child(title)
+                // The disclosure chevron only shows while hovering, as in Finder.
+                .child(
+                    div()
+                        .opacity(if collapsed { 1. } else { 0. })
+                        .group_hover("sidebar-section", |s| s.opacity(1.))
+                        .child(icon(if collapsed { Icon::ChevronRight } else { Icon::ChevronDown }, px(10.), t.text3)),
+                )
                 .on_click(move |_, _, cx| {
                     Settings::update(cx, |d| {
                         if d.collapsed_sections.iter().any(|s| s == id) {
@@ -308,11 +316,16 @@ fn server_menu(uri: String, saved: bool) -> Box<dyn Fn(&App) -> Vec<MenuItem>> {
     })
 }
 
+/// The sidebar's width (the root lays it out before drawing it).
+pub fn width(cx: &App) -> f32 {
+    Settings::get(cx).sidebar_width.clamp(170., 360.)
+}
+
 pub fn render(window: &mut Window, cx: &mut App) -> AnyElement {
     let t = *Theme::get(cx);
     let expanded = window.use_keyed_state("sidebar-expanded", cx, |_, _| Expanded::default());
     let s = Settings::get(cx).clone();
-    let width = s.sidebar_width.clamp(170., 360.);
+    let width = width(cx);
     let collapsed = |id: &str| s.collapsed_sections.iter().any(|x| x == id);
     let (places, current) = {
         let w = ws(cx).read(cx);

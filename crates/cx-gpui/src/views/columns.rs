@@ -3,7 +3,7 @@
 //! to three), and the column to the right lists the selected folder, or
 //! previews the selected file.
 
-use super::file_list::{background_menu, drop_files, item_menu, DragPreview, DraggedFiles, FileList};
+use super::file_list::{background_menu, drop_files, item_menu, DragPreview, DraggedFiles, FileList, RowCtx};
 use crate::file_icon::file_icon;
 use crate::folder::{has_snapshot, ItemRef, Source, SourceKind, Status};
 use crate::format::{child_uri, format_date_full, format_size, type_label, uri_name};
@@ -493,7 +493,13 @@ fn current_column(list: &mut FileList, index: usize, col_w: f32, grip: AnyElemen
         n,
         cx.processor(move |this: &mut FileList, range: std::ops::Range<usize>, window, cx| {
             let rows = this.with_tab(cx, |tab, _| tab.visible(cx));
-            range.filter_map(|i| rows.get(i).cloned().map(|r| (i, r))).map(|(i, row)| current_row(this, i, row, window, cx)).collect()
+            if crate::perf::enabled() && !range.is_empty() {
+                let uri = this.with_tab(cx, |tab, _| tab.source(cx).uri.clone());
+                crate::perf::rows_shown(&uri, rows.len());
+            }
+            let ctx = this.row_ctx(window, cx);
+            let dir = this.with_tab(cx, |tab, _| tab.dir_uri(cx));
+            range.filter_map(|i| rows.get(i).cloned().map(|r| (i, r))).map(|(i, row)| current_row(this, &ctx, &dir, i, row, cx)).collect()
         }),
     )
     .track_scroll(&scroll)
@@ -506,17 +512,17 @@ fn current_column(list: &mut FileList, index: usize, col_w: f32, grip: AnyElemen
         .into_any_element()
 }
 
-fn current_row(list: &mut FileList, i: usize, row: ItemRef, window: &mut Window, cx: &mut Context<FileList>) -> AnyElement {
+fn current_row(list: &mut FileList, ctx: &RowCtx, dir: &str, i: usize, row: ItemRef, cx: &mut Context<FileList>) -> AnyElement {
     let t = *Theme::get(cx);
-    let (bg, border, opacity) = list.row_colors(&row, 0, window, cx);
-    let focused = list.focus.contains_focused(window, cx);
+    let (bg, border, opacity) = list.row_colors_in(ctx, &row, 0, cx);
+    let focused = ctx.focused;
     let selected = list.with_tab(cx, |tab, _| tab.selection.contains(row.key()));
     // Finder: the selection is solid accent while the column has the keyboard.
     let (bg, fg, chevron) = if selected && focused { (t.accent, t.accent_text, t.accent_text) } else { (bg, t.text, t.text3) };
     let e = &row.entry;
-    let uri = list.with_tab(cx, |tab, _| tab.uri_of(&row, cx));
+    let uri = row.uri.clone().unwrap_or_else(|| child_uri(dir, &e.name));
     let rename = list.rename_input(row.key());
-    let payload = list.drag_payload(&row, cx);
+    let payload = list.drag_payload(&row);
     let (r1, r2) = (row.clone(), row.clone());
     let is_dir = e.is_dir;
     div()
@@ -537,7 +543,7 @@ fn current_row(list: &mut FileList, i: usize, row: ItemRef, window: &mut Window,
         .when(bg == gpui::transparent_black(), |d| d.hover(|s| s.bg(t.hover)))
         .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev, w, cx| this.row_mouse_down(&r1, ev, w, cx)))
         .on_click(cx.listener(move |this, ev, w, cx| this.click_row(&r2, ev, w, cx)))
-        .when(rename.is_none(), |d| d.on_drag(payload, move |d, _, _, cx| cx.new(|_| DragPreview(d.clone()))).external_drag_payload(|d: &DraggedFiles, _, _| crate::views::file_list::external_payload(d)))
+        .when(rename.is_none(), |d| d.on_drag(payload, move |d, _, _, cx| cx.new(|_| DragPreview(d.clone()))).external_drag_payload(|d: &DraggedFiles, _, cx| crate::views::file_list::external_payload(d, cx)))
         .when(is_dir, |d| {
             d.drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(t.accent_soft)).on_drop(move |files: &DraggedFiles, w, cx| drop_files(files, uri.clone(), w, cx))
         })

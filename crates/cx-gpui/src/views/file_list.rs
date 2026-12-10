@@ -66,8 +66,18 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 /// Files being dragged (from a list, to a folder row, a pane, the sidebar or a tab).
+///
+/// Every row carries one of these, so it is cheap to make: which files it
+/// stands for (the row alone, or the whole selection when the row is part of
+/// it) is worked out once, when a drag actually starts.
 #[derive(Clone)]
 pub struct DraggedFiles {
+    pane: usize,
+    row: ItemRef,
+    files: std::rc::Rc<std::cell::OnceCell<DragFiles>>,
+}
+
+pub struct DragFiles {
     pub uris: Vec<String>,
     /// Which of `uris` are folders (for dragging out to other apps).
     pub dirs: Vec<bool>,
@@ -75,12 +85,36 @@ pub struct DraggedFiles {
     pub first: (String, bool, bool),
 }
 
+impl DraggedFiles {
+    pub fn new(pane: usize, row: ItemRef) -> DraggedFiles {
+        DraggedFiles { pane, row, files: Default::default() }
+    }
+
+    /// What is being dragged: the selection when the row is in it, else the row.
+    pub fn files(&self, cx: &App) -> &DragFiles {
+        self.files.get_or_init(|| {
+            let w = ws(cx).read(cx);
+            let t = w.panes[self.pane].active_tab();
+            let row = &self.row;
+            let mut items = if t.selection.contains(row.key()) { t.selected_entries(cx) } else { vec![] };
+            if !items.iter().any(|e| e.key() == row.key()) {
+                items = vec![row.clone()];
+            }
+            let uris: Vec<String> = items.iter().map(|e| t.uri_of(e, cx)).collect();
+            let dirs: Vec<bool> = items.iter().map(|e| e.entry.is_dir).collect();
+            let label: SharedString = if items.len() == 1 { row.entry.name.clone().into() } else { format!("{} items", items.len()).into() };
+            DragFiles { uris, dirs, label, first: (row.entry.name.clone(), row.entry.is_dir, row.entry.executable) }
+        })
+    }
+}
+
 pub struct DragPreview(pub DraggedFiles);
 
 impl Render for DragPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *Theme::get(cx);
-        let (name, dir, exe) = &self.0.first;
+        let files = self.0.files(cx);
+        let (name, dir, exe) = &files.first;
         div()
             .flex()
             .items_center()
@@ -95,12 +129,13 @@ impl Render for DragPreview {
             .text_size(px(12.))
             .text_color(t.text)
             .child(file_icon(name, *dir, *exe, 16., cx))
-            .child(self.0.label.clone())
+            .child(files.label.clone())
     }
 }
 
 /// Drop files on a folder: move within the same device, copy across (⌥ copies).
 pub fn drop_files(d: &DraggedFiles, dest: String, window: &Window, cx: &mut App) {
+    let d = d.files(cx);
     if d.uris.iter().any(|u| *u == dest || dest.starts_with(&format!("{}/", u.trim_end_matches('/')))) {
         return;
     }
@@ -117,7 +152,8 @@ pub fn drop_files(d: &DraggedFiles, dest: String, window: &Window, cx: &mut App)
 }
 
 /// Local files dragged out of the window become a native file drag (to Finder, mail…).
-pub fn external_payload(d: &DraggedFiles) -> Option<gpui::ExternalDragPayload> {
+pub fn external_payload(d: &DraggedFiles, cx: &App) -> Option<gpui::ExternalDragPayload> {
+    let d = d.files(cx);
     let paths: Vec<(std::path::PathBuf, bool)> = d
         .uris
         .iter()
@@ -137,6 +173,15 @@ pub fn drop_external(paths: &gpui::ExternalPaths, dest: String, cx: &mut App) {
         return;
     }
     ws(cx).update(cx, |w, cx| w.transfer(uris, dest, false, cx));
+}
+
+/// Per-pass row context (see `FileList::row_ctx`).
+pub struct RowCtx {
+    pub focused: bool,
+    stripes: bool,
+    /// Something is cut to the clipboard (rows then check whether they are).
+    cut: bool,
+    pub tab: u64,
 }
 
 /// Column being resized in the Details header.
@@ -468,17 +513,8 @@ impl FileList {
         }
     }
 
-    pub fn drag_payload(&self, row: &ItemRef, cx: &App) -> DraggedFiles {
-        self.with_tab(cx, |t, _| {
-            let mut items = t.selected_entries(cx);
-            if !items.iter().any(|e| e.key() == row.key()) {
-                items = vec![row.clone()];
-            }
-            let uris: Vec<String> = items.iter().map(|e| t.uri_of(e, cx)).collect();
-            let dirs: Vec<bool> = items.iter().map(|e| e.entry.is_dir).collect();
-            let label: SharedString = if items.len() == 1 { row.entry.name.clone().into() } else { format!("{} items", items.len()).into() };
-            DraggedFiles { uris, dirs, label, first: (row.entry.name.clone(), row.entry.is_dir, row.entry.executable) }
-        })
+    pub fn drag_payload(&self, row: &ItemRef) -> DraggedFiles {
+        DraggedFiles::new(self.pane, row.clone())
     }
 
     // ---- rename ----
@@ -545,13 +581,24 @@ impl FileList {
     // ---- rendering helpers shared by the views ----
 
     /// Background, selection and focus styling of a row or tile.
+    /// What all the rows drawn in one pass share, looked up once.
+    pub fn row_ctx(&self, window: &Window, cx: &App) -> RowCtx {
+        let (tab, cut) = self.with_tab(cx, |tab, w| (tab.id, w.clipboard_cut && !w.clipboard.is_empty()));
+        RowCtx { focused: self.focus.contains_focused(window, cx), stripes: Settings::get(cx).stripes, cut, tab }
+    }
+
     pub fn row_colors(&self, row: &ItemRef, index: usize, window: &Window, cx: &App) -> (gpui::Hsla, Option<gpui::Hsla>, f32) {
-        let t = *Theme::get(cx);
-        let s = Settings::get(cx);
+        let ctx = self.row_ctx(window, cx);
+        self.row_colors_in(&ctx, row, index, cx)
+    }
+
+    /// Background, border and opacity of a row, given the pass's `RowCtx`.
+    pub fn row_colors_in(&self, ctx: &RowCtx, row: &ItemRef, index: usize, cx: &App) -> (gpui::Hsla, Option<gpui::Hsla>, f32) {
+        let t = Theme::get(cx);
         self.with_tab(cx, |tab, w| {
             let key = row.key();
             let selected = tab.selection.contains(key);
-            let focused = self.focus.contains_focused(window, cx);
+            let focused = ctx.focused;
             let cursor = focused && tab.cursor.as_deref() == Some(key);
             let fresh = tab.source(cx).fresh.contains(key);
             let bg = if selected {
@@ -562,24 +609,23 @@ impl FileList {
                 }
             } else if fresh {
                 t.fresh
-            } else if s.stripes && index % 2 == 1 {
+            } else if ctx.stripes && index % 2 == 1 {
                 t.zebra
             } else {
                 gpui::transparent_black()
             };
             let border = cursor.then_some(if selected { t.sel_stroke } else { with_alpha(t.accent, 0.6) });
-            let cut = w.clipboard_cut && w.is_cut(&tab.uri_of(row, cx));
+            let cut = ctx.cut && w.is_cut(&tab.uri_of(row, cx));
             (bg, border, if cut { 0.5 } else { 1. })
         })
     }
 
     pub fn render_details(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
-        let s = Settings::get(cx).clone();
         let (rows, sort, scroll, outline) = self.with_tab(cx, |tab, _| {
             (tab.visible(cx), tab.source(cx).sort(), tab.list_scroll.clone(), tab.source(cx).kind != SourceKind::Home)
         });
-        let cols = s.details_cols;
+        let cols = Settings::get(cx).details_cols;
         let n = rows.len();
         let row_h = t.row_h;
         let header = {
@@ -598,11 +644,14 @@ impl FileList {
                         None => d.flex_1().min_w(px(120.)),
                     })
                     .when(right, |d| d.justify_end())
-                    .text_color(if active { t.text } else { t.text2 })
-                    .hover(|s| s.bg(t.hover))
+                    .text_color(if active { t.text2 } else { t.text3 })
+                    .when(active, |d| d.font_weight(gpui::FontWeight::MEDIUM))
+                    .hover(|s| s.text_color(t.text))
                     .cursor_pointer()
+                    // A hairline between columns, like Finder's list header.
+                    .when(width.is_some(), |d| d.child(div().absolute().left_0().top(px(6.)).bottom(px(6.)).w(px(1.)).bg(t.stroke)))
                     .child(label)
-                    .when(active, |d| d.child(icon(if sort.desc { Icon::ChevronDown } else { Icon::ChevronUp }, px(12.), t.text2)))
+                    .when(active, |d| d.child(icon(if sort.desc { Icon::ChevronDown } else { Icon::ChevronUp }, px(10.), t.text2)))
                     .on_click(cx.listener(move |_, _, _, cx| ws(cx).update(cx, |w, cx| w.sort_by(key, cx))))
                     .when(width.is_some(), |d| {
                         d.child(
@@ -622,11 +671,11 @@ impl FileList {
             div()
                 .flex()
                 .flex_none()
-                .h(px(30.))
+                .h(px(28.))
                 .mx(px(8.))
                 .border_b_1()
                 .border_color(t.stroke)
-                .text_size(px(12.))
+                .text_size(px(11.5))
                 .on_drag_move(cx.listener(move |_, e: &gpui::DragMoveEvent<ColumnResize>, _, cx| {
                     let ColumnResize(key) = *e.drag(cx);
                     let right = e.bounds.right();
@@ -659,10 +708,16 @@ impl FileList {
             n,
             cx.processor(move |this: &mut FileList, range: std::ops::Range<usize>, window, cx| {
                 let t = *Theme::get(cx);
-                let rows = this.with_tab(cx, |tab, _| tab.visible(cx));
+                let (rows, dir) = this.with_tab(cx, |tab, _| (tab.visible(cx), tab.dir_uri(cx)));
+                if crate::perf::enabled() && !range.is_empty() {
+                    let uri = this.with_tab(cx, |tab, _| tab.source(cx).uri.clone());
+                    crate::perf::rows_shown(&uri, rows.len());
+                }
+                let ctx = this.row_ctx(window, cx);
+                let shared = crate::views::sharing::has_shares(cx);
                 range
                     .filter_map(|i| rows.get(i).cloned().map(|r| (i, r)))
-                    .map(|(i, row)| this.details_row(i, row, cols, outline, now, row_h, &t, window, cx))
+                    .map(|(i, row)| this.details_row(i, row, &ctx, &dir, shared, cols, outline, now, row_h, &t, cx))
                     .collect()
             }),
         )
@@ -698,31 +753,37 @@ impl FileList {
         &mut self,
         i: usize,
         row: ItemRef,
+        ctx: &RowCtx,
+        dir: &str,
+        shared: bool,
         cols: crate::settings::DetailsCols,
         outline: bool,
         now: i64,
         row_h: Pixels,
         t: &Theme,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (bg, border, opacity) = self.row_colors(&row, i, window, cx);
+        let (bg, border, opacity) = self.row_colors_in(ctx, &row, i, cx);
         let e = &row.entry;
-        let (expanded, uri, hidden) = self.with_tab(cx, |tab, _| (e.is_dir && tab.is_expanded(&row, cx), tab.uri_of(&row, cx), e.hidden));
-        let size_text = if e.is_dir {
-            Sizes::get(&uri, cx).map(|p| if p.done { format_size(p.bytes) } else { format!("{}…", format_size(p.bytes)) }).unwrap_or_default()
-        } else {
-            format_size(e.size)
+        let hidden = e.hidden;
+        let is_dir = e.is_dir;
+        // Only folders need their URI while drawing (sizes, outline, shares, drops).
+        let uri = is_dir.then(|| row.uri.clone().unwrap_or_else(|| crate::format::child_uri(dir, &e.name)));
+        let (expanded, size_text) = match &uri {
+            Some(uri) => (
+                self.with_tab(cx, |tab, _| tab.expanded.contains_key(uri)),
+                Sizes::get(uri, cx).map(|p| if p.done { format_size(p.bytes) } else { format!("{}…", format_size(p.bytes)) }).unwrap_or_default(),
+            ),
+            None => (false, format_size(e.size)),
         };
         let rename = self.rename_input(row.key());
         let indent = row.depth as f32 * 16.;
-        let id = self.tab_id(cx);
+        let id = ctx.tab;
         let r1 = row.clone();
         let r2 = row.clone();
         let r3 = row.clone();
-        let payload = self.drag_payload(&row, cx);
-        let is_dir = e.is_dir;
-        let drop_uri = uri.clone();
+        let payload = self.drag_payload(&row);
+        let drop_uri = uri.clone().unwrap_or_default();
         let snippet = match (&row.snippet, row.line) {
             (Some(s), Some(l)) => Some(format!("{l}: {s}")),
             (Some(s), None) => Some(s.clone()),
@@ -745,7 +806,7 @@ impl FileList {
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev, w, cx| this.row_mouse_down(&r1, ev, w, cx)))
             .on_click(cx.listener(move |this, ev, w, cx| this.click_row(&r2, ev, w, cx)))
             .on_drag(payload, move |d, _, _, cx| cx.new(|_| DragPreview(d.clone())))
-            .external_drag_payload(|d: &DraggedFiles, _, _| external_payload(d))
+            .external_drag_payload(|d: &DraggedFiles, _, cx| external_payload(d, cx))
             .when(is_dir, |d| {
                 d.drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(with_alpha(gpui::hsla(0.58, 0.9, 0.5, 1.), 0.25)))
                     .on_drop({
@@ -786,7 +847,7 @@ impl FileList {
                                     }))
                             }),
                     )
-                    .child(if e.is_dir && crate::views::sharing::is_shared(&uri, cx) {
+                    .child(if shared && uri.as_deref().is_some_and(|u| crate::views::sharing::is_shared(u, cx)) {
                         crate::file_icon::shared_folder_icon(16., cx)
                     } else {
                         file_icon(&e.name, e.is_dir, e.executable, 16., cx)

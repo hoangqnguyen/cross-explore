@@ -36,6 +36,9 @@ pub struct Theme {
     pub file_edge: Hsla,
     pub row_h: Pixels,
     pub compact: bool,
+    /// The window is see-through and blurred (macOS): the sidebar and the
+    /// toolbar show the desktop softly behind them, the content stays solid.
+    pub translucent: bool,
 }
 
 impl Global for Theme {}
@@ -82,6 +85,7 @@ impl Theme {
             file_edge: ca(0x00000047),
             row_h: px(30.),
             compact: false,
+            translucent: false,
         }
     }
 
@@ -119,6 +123,7 @@ impl Theme {
             file_edge: ca(0x00000073),
             row_h: px(30.),
             compact: false,
+            translucent: false,
         }
     }
 
@@ -130,6 +135,14 @@ impl Theme {
         };
         let mut t = if dark { Theme::dark() } else { Theme::light() };
         t.compact = compact;
+        if cfg!(target_os = "macos") {
+            t.translucent = true;
+            // A tint over the blur, as in Finder; chrome and sidebar sit on it.
+            t.window = if dark { ca(0x232326c4) } else { ca(0xebebedc8) };
+            t.chrome = ca(0x00000000);
+            t.sidebar = ca(0x00000000);
+            t.layer = if dark { c(0x1e1e1e) } else { c(0xffffff) };
+        }
         t.row_h = if compact { px(24.) } else { px(30.) };
         t
     }

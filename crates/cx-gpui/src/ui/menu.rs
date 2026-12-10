@@ -3,8 +3,8 @@
 
 use crate::icons::{icon, Icon};
 use crate::state::{AppState, MenuItem};
-use crate::theme::Theme;
-use gpui::{
+use crate::theme::{with_alpha, Theme};
+use gpui::{AnimationExt, 
     actions, anchored, deferred, div, prelude::*, px, App, Context, Anchor, ElementId, Entity, FocusHandle, Focusable, KeyBinding, Pixels, Point, Window,
 };
 use std::rc::Rc;
@@ -30,11 +30,14 @@ pub struct MenuView {
     open_sub: Option<(usize, Entity<MenuView>)>,
     focus: FocusHandle,
     is_sub: bool,
+    /// The menu's right edge last frame: a submenu opens to the left when
+    /// there's no room on the right, like a native menu.
+    right_edge: Pixels,
 }
 
 impl MenuView {
     pub fn new(items: Rc<Vec<MenuItem>>, is_sub: bool, cx: &mut Context<Self>) -> MenuView {
-        MenuView { items, highlighted: None, open_sub: None, focus: cx.focus_handle(), is_sub }
+        MenuView { items, highlighted: None, open_sub: None, focus: cx.focus_handle(), is_sub, right_edge: px(0.) }
     }
 
     fn selectable(&self, i: usize) -> bool {
@@ -123,13 +126,28 @@ impl Focusable for MenuView {
 }
 
 impl Render for MenuView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *Theme::get(cx);
+        let flip = self.right_edge + px(240.) > window.viewport_size().width;
+        let me = cx.entity().downgrade();
         let any_icon = self.items.iter().any(|i| matches!(i, MenuItem::Action { icon: Some(_), .. } | MenuItem::Action { checked: Some(_), .. } | MenuItem::Submenu { icon: Some(_), .. }));
         let open_sub = self.open_sub.clone();
         div()
             .key_context("Menu")
             .track_focus(&self.focus)
+            .relative()
+            .child(
+                gpui::canvas(
+                    move |b, _, cx| {
+                        if let Some(m) = me.upgrade() {
+                            m.update(cx, |m, _| m.right_edge = b.right());
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .on_action(cx.listener(Self::up))
             .on_action(cx.listener(Self::down))
             .on_action(cx.listener(Self::confirm))
@@ -139,10 +157,10 @@ impl Render for MenuView {
             .occlude()
             .flex()
             .flex_col()
-            .min_w(px(220.))
+            .min_w(px(200.))
             .max_w(px(420.))
-            .p(px(4.))
-            .rounded(px(8.))
+            .p(px(5.))
+            .rounded(px(9.))
             .bg(t.flyout)
             .border_1()
             .border_color(t.stroke_strong)
@@ -152,29 +170,34 @@ impl Render for MenuView {
             .children(self.items.iter().enumerate().map(|(i, item)| {
                 let hl = self.highlighted == Some(i);
                 match item {
-                    MenuItem::Separator => div().my(px(4.)).mx(px(-4.)).h(px(1.)).bg(t.stroke).into_any_element(),
+                    MenuItem::Separator => div().my(px(5.)).mx(px(9.)).h(px(1.)).bg(t.stroke_strong).into_any_element(),
                     MenuItem::Action { label, icon: ic, shortcut, enabled, checked, danger, .. } => {
-                        let color = if !*enabled { t.text3 } else if *danger { t.danger } else { t.text };
+                        // Like a native menu: the highlighted item fills with the accent.
+                        let lit = hl && *enabled;
+                        let color = if !*enabled { t.text3 } else if lit { t.accent_text } else if *danger { t.danger } else { t.text };
+                        let icon_color = if lit || !*enabled || *danger { color } else { t.text2 };
                         div()
                             .id(ElementId::Integer(i as u64))
                             .flex()
                             .items_center()
-                            .gap(px(10.))
-                            .h(px(30.))
-                            .px(px(10.))
+                            .gap(px(8.))
+                            .h(px(26.))
+                            .px(px(9.))
                             .rounded(px(5.))
                             .text_color(color)
-                            .when(hl && *enabled, |d| d.bg(t.hover))
-                            .when(*enabled, |d| d.hover(|s| s.bg(t.hover)).cursor_pointer())
+                            .when(lit, |d| d.bg(t.accent))
+                            .when(*enabled, |d| d.cursor_pointer())
                             .when(any_icon, |d| {
-                                d.child(div().size(px(16.)).flex_none().map(|d| match (checked, ic) {
-                                    (Some(true), _) => d.child(icon(Icon::Check, px(16.), t.accent)),
-                                    (_, Some(ic)) => d.child(icon(*ic, px(16.), color)),
+                                d.child(div().size(px(15.)).flex_none().flex().items_center().justify_center().map(|d| match (checked, ic) {
+                                    (Some(true), _) => d.child(icon(Icon::Check, px(14.), if lit { color } else { t.accent })),
+                                    (_, Some(ic)) => d.child(icon(*ic, px(14.), icon_color)),
                                     _ => d,
                                 }))
                             })
                             .child(div().flex_1().truncate().child(label.clone()))
-                            .when_some(shortcut.clone(), |d, s| d.child(div().pl(px(16.)).text_size(px(12.)).text_color(t.text3).child(s)))
+                            .when_some(shortcut.clone(), |d, s| {
+                                d.child(div().pl(px(20.)).text_size(px(12.)).text_color(if lit { with_alpha(t.accent_text, 0.8) } else { t.text3 }).child(s))
+                            })
                             .on_hover(cx.listener(move |m, hovered: &bool, _, cx| {
                                 if *hovered {
                                     m.highlighted = Some(i);
@@ -189,21 +212,25 @@ impl Render for MenuView {
                     }
                     MenuItem::Submenu { label, icon: ic, .. } => {
                         let is_open = open_sub.as_ref().is_some_and(|(j, _)| *j == i);
+                        let lit = hl || is_open;
+                        let color = if lit { t.accent_text } else { t.text };
                         div()
                             .id(ElementId::Integer(i as u64))
                             .relative()
                             .flex()
                             .items_center()
-                            .gap(px(10.))
-                            .h(px(30.))
-                            .px(px(10.))
+                            .gap(px(8.))
+                            .h(px(26.))
+                            .px(px(9.))
                             .rounded(px(5.))
                             .cursor_pointer()
-                            .when(hl || is_open, |d| d.bg(t.hover))
-                            .hover(|s| s.bg(t.hover))
-                            .when(any_icon, |d| d.child(div().size(px(16.)).flex_none().when_some(*ic, |d, ic| d.child(icon(ic, px(16.), t.text)))))
+                            .text_color(color)
+                            .when(lit, |d| d.bg(t.accent))
+                            .when(any_icon, |d| {
+                                d.child(div().size(px(15.)).flex_none().flex().items_center().justify_center().when_some(*ic, |d, ic| d.child(icon(ic, px(14.), if lit { color } else { t.text2 }))))
+                            })
                             .child(div().flex_1().child(label.clone()))
-                            .child(icon(Icon::ChevronRight, px(14.), t.text3))
+                            .child(icon(Icon::ChevronRight, px(12.), if lit { color } else { t.text3 }))
                             .on_hover(cx.listener(move |m, hovered: &bool, w, cx| {
                                 if *hovered {
                                     m.highlighted = Some(i);
@@ -214,7 +241,20 @@ impl Render for MenuView {
                             }))
                             .on_click(cx.listener(move |m, _, w, cx| m.activate(i, w, cx)))
                             .when_some(open_sub.clone().filter(|(j, _)| *j == i), |d, (_, sub)| {
-                                d.child(deferred(anchored().anchor(Anchor::TopLeft).snap_to_window_with_margin(px(8.)).child(div().ml(px(200.)).mt(px(-4.)).child(sub))).with_priority(3))
+                                // Opens beside the item, flush with the parent menu's right edge.
+                                d.child(if flip {
+                                    div()
+                                        .absolute()
+                                        .top(px(-6.))
+                                        .left_0()
+                                        .child(deferred(anchored().anchor(Anchor::TopRight).snap_to_window_with_margin(px(8.)).child(div().mr(px(14.)).child(sub))).with_priority(3))
+                                } else {
+                                    div()
+                                        .absolute()
+                                        .top(px(-6.))
+                                        .left(gpui::relative(1.))
+                                        .child(deferred(anchored().anchor(Anchor::TopLeft).snap_to_window_with_margin(px(8.)).child(div().ml(px(6.)).child(sub))).with_priority(3))
+                                })
                             })
                             .into_any_element()
                     }
@@ -225,12 +265,13 @@ impl Render for MenuView {
 
 /// The open menu as an overlay at its position (rendered by the root view).
 pub fn overlay(view: Entity<MenuView>, position: Point<Pixels>) -> impl IntoElement {
+    let id = view.entity_id().as_u64();
     deferred(
         anchored()
             .position(position)
             .anchor(Anchor::TopLeft)
             .snap_to_window_with_margin(px(8.))
-            .child(div().mt(px(2.)).child(view)),
+            .child(div().mt(px(2.)).child(view).with_animation(("menu-pop", id), crate::ui::pop_in(), |el, d| el.opacity(d))),
     )
     .with_priority(2)
 }

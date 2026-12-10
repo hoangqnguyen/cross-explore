@@ -9,6 +9,8 @@ use crate::ui::tooltip;
 use crate::workspace::ws;
 use gpui::{div, prelude::*, px, Context, Subscription, Task, Window};
 
+pub const HEIGHT: f32 = 26.;
+
 pub struct StatusBar {
     space_for: String,
     space: Option<(u64, u64)>,
@@ -18,7 +20,8 @@ pub struct StatusBar {
 
 impl StatusBar {
     pub fn new(cx: &mut Context<Self>) -> StatusBar {
-        let subs = vec![cx.observe(&ws(cx), |_, _, cx| cx.notify())];
+        // Drawn cached by the root: redraw on whatever it shows.
+        let subs = vec![cx.observe(&ws(cx), |_, _, cx| cx.notify()), cx.observe(&Settings::entity(cx), |_, _, cx| cx.notify())];
         StatusBar { space_for: String::new(), space: None, task: None, _subs: subs }
     }
 }
@@ -72,12 +75,12 @@ impl Render for StatusBar {
             .flex_none()
             .items_center()
             .gap(px(10.))
-            .h(px(28.))
+            .h(px(HEIGHT))
             .px(px(12.))
-            .bg(t.chrome)
+            .bg(t.layer)
             .border_t_1()
             .border_color(t.stroke)
-            .text_size(px(12.))
+            .text_size(px(11.5))
             .text_color(t.text2)
             .child(
                 div()

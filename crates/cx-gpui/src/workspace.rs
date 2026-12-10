@@ -10,8 +10,9 @@ use crate::state::{self, toast, toast_error, AppState};
 use cx_engine::JobView;
 use cx_transfer::{ConflictPolicy, UndoOp};
 use gpui::{App, Context, Entity, ScrollHandle, Subscription, Task, UniformListScrollHandle};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 pub fn is_archive(name: &str) -> bool {
@@ -58,9 +59,39 @@ pub struct Tab {
     /// Scroll offset to restore after navigation.
     pub restore_scroll: Cell<Option<f32>>,
     visible_cache: RefCell<Option<(VisibleKey, Arc<Vec<ItemRef>>)>>,
+    /// Built on demand from the visible rows (selection and cursor lookups).
+    row_index: RefCell<Option<RowIndex>>,
     index_hint: Cell<usize>,
     /// Type-to-select buffer and when it was last typed into.
     pub type_buffer: RefCell<(String, std::time::Instant)>,
+}
+
+/// A visible row in the key → position index: hashes and compares as its
+/// key, so the index is looked up by `&str` without copying any key.
+#[derive(Clone)]
+struct RowKey(ItemRef);
+
+impl PartialEq for RowKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.key() == other.0.key()
+    }
+}
+impl Eq for RowKey {}
+impl Hash for RowKey {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.0.key().hash(h)
+    }
+}
+impl std::borrow::Borrow<str> for RowKey {
+    fn borrow(&self) -> &str {
+        self.0.key()
+    }
+}
+
+/// Positions of the visible rows by key, for the rows it was built from.
+struct RowIndex {
+    rows: Arc<Vec<ItemRef>>,
+    pos: HashMap<RowKey, usize>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -121,20 +152,19 @@ impl Tab {
             }
         }
         let q = self.filter.trim().to_lowercase();
-        let keep = |e: &Item| (show_hidden || !e.entry.hidden) && (q.is_empty() || e.entry.name.to_lowercase().contains(&q));
-        let rows: Vec<ItemRef> = if self.expanded.is_empty() {
+        let keep = |e: &Item| (show_hidden || !e.entry.hidden) && (q.is_empty() || contains_folded(&e.entry.name, &q));
+        let rows: Arc<Vec<ItemRef>> = if self.expanded.is_empty() {
             if show_hidden && q.is_empty() {
-                (*src.items).clone()
+                src.items.clone()
             } else {
-                src.items.iter().filter(|e| keep(e)).cloned().collect()
+                Arc::new(src.items.iter().filter(|e| keep(e)).cloned().collect())
             }
         } else {
             let mut out = Vec::new();
             let dir = src.dir_uri();
             self.walk_outline(&src.items, &dir, 0, &keep, &mut out, cx);
-            out
+            Arc::new(out)
         };
-        let rows = Arc::new(rows);
         *self.visible_cache.borrow_mut() = Some((key, rows.clone()));
         rows
     }
@@ -173,11 +203,25 @@ impl Tab {
         self.expanded.contains_key(&self.uri_of(item, cx))
     }
 
+    /// The key → position index of `rows` (the current visible rows), built
+    /// once per change of the rows.
+    fn row_index(&self, rows: &Arc<Vec<ItemRef>>) -> Ref<'_, HashMap<RowKey, usize>> {
+        let fresh = self.row_index.borrow().as_ref().is_some_and(|i| Arc::ptr_eq(&i.rows, rows));
+        if !fresh {
+            let mut pos = HashMap::with_capacity(rows.len());
+            for (i, r) in rows.iter().enumerate() {
+                pos.entry(RowKey(r.clone())).or_insert(i);
+            }
+            *self.row_index.borrow_mut() = Some(RowIndex { rows: rows.clone(), pos });
+        }
+        Ref::map(self.row_index.borrow(), |i| &i.as_ref().unwrap().pos)
+    }
+
     /// Position of the row with `key` in `visible`, looking near the last hit first.
     pub fn index_of(&self, key: &str, cx: &App) -> Option<usize> {
         let rows = self.visible(cx);
         let h = self.index_hint.get();
-        for d in 0..=64usize {
+        for d in 0..=8usize {
             if h + d < rows.len() && rows[h + d].key() == key {
                 self.index_hint.set(h + d);
                 return Some(h + d);
@@ -187,18 +231,46 @@ impl Tab {
                 return Some(h - d);
             }
         }
-        let i = rows.iter().position(|e| e.key() == key);
+        let i = self.row_index(&rows).get(key).copied();
         if let Some(i) = i {
             self.index_hint.set(i);
         }
         i
     }
 
+    /// The selected rows that are visible, in visible order.
     pub fn selected_entries(&self, cx: &App) -> Vec<ItemRef> {
         if self.selection.is_empty() {
             return vec![];
         }
-        self.visible(cx).iter().filter(|e| self.selection.contains(e.key())).cloned().collect()
+        let rows = self.visible(cx);
+        if self.selection.len() * 4 >= rows.len() {
+            return rows.iter().filter(|e| self.selection.contains(e.key())).cloned().collect();
+        }
+        let mut at: Vec<usize> = {
+            let index = self.row_index(&rows);
+            self.selection.iter().filter_map(|k| index.get(k.as_str()).copied()).collect()
+        };
+        at.sort_unstable();
+        at.into_iter().map(|i| rows[i].clone()).collect()
+    }
+
+    /// How many rows the file actions would apply to (`targets().len()`),
+    /// counting no further than `cap`.
+    pub fn target_count(&self, cap: usize, cx: &App) -> usize {
+        if self.selection.is_empty() {
+            return usize::from(self.cursor.as_ref().is_some_and(|k| self.index_of(k, cx).is_some())).min(cap);
+        }
+        let rows = self.visible(cx);
+        let n = {
+            let index = self.row_index(&rows);
+            self.selection.iter().filter(|k| index.contains_key(k.as_str())).take(cap).count()
+        };
+        if n > 0 {
+            n
+        } else {
+            usize::from(self.cursor.as_ref().is_some_and(|k| self.index_of(k, cx).is_some())).min(cap)
+        }
     }
 
     pub fn cursor_entry(&self, cx: &App) -> Option<ItemRef> {
@@ -306,6 +378,16 @@ impl Tab {
     }
 }
 
+/// Whether `name` contains `q` (already lowercase), ignoring case; without
+/// allocating when the name is ASCII (the filter runs over every row per key).
+pub fn contains_folded(name: &str, q: &str) -> bool {
+    if !name.is_ascii() || !q.is_ascii() {
+        return name.to_lowercase().contains(q);
+    }
+    let (n, q) = (name.as_bytes(), q.as_bytes());
+    q.is_empty() || n.windows(q.len()).any(|w| w.iter().zip(q).all(|(a, b)| a.to_ascii_lowercase() == *b))
+}
+
 /// Case-insensitive glob: `*` and `?`.
 pub fn glob_match(pattern: &str, name: &str) -> bool {
     fn rec(p: &[char], n: &[char]) -> bool {
@@ -378,7 +460,11 @@ impl Workspace {
         // places (sidebar) arrive a moment later.
         let session = Settings::get(cx).session.clone();
         if let Some(start) = start {
-            self.add_tab(0, &start, true, None, None, cx);
+            // A local folder or file (a file shows selected in its folder),
+            // else a URI as given.
+            if local_path_of(&start).and_then(|p| self.open_local_path(&p, cx)).is_none() {
+                self.add_tab(0, &start, true, None, None, cx);
+            }
         } else if let Some(s) = session.filter(|s| s.panes.iter().any(|p| !p.tabs.is_empty())) {
             self.restore(&s, cx);
         }
@@ -496,6 +582,7 @@ impl Workspace {
             reveal_cursor: Cell::new(false),
             restore_scroll: Cell::new(None),
             visible_cache: RefCell::new(None),
+            row_index: RefCell::new(None),
             index_hint: Cell::new(0),
             type_buffer: RefCell::new((String::new(), std::time::Instant::now())),
         };
@@ -660,6 +747,7 @@ impl Workspace {
     }
 
     fn open_in_tab(&mut self, id: u64, uri: &str, select: Option<String>, cx: &mut Context<Self>) {
+        crate::perf::nav_begin(uri);
         let (src, sub) = self.make_source(uri, cx);
         let Some(t) = self.tab_mut(id) else { return };
         let mem = t.memory.get(uri).cloned();
@@ -736,6 +824,46 @@ impl Workspace {
     pub fn navigate_active(&mut self, uri: &str, cx: &mut Context<Self>) {
         let id = self.active_id(cx);
         self.navigate(id, uri, None, cx);
+    }
+
+    /// Show a local path handed over by the system (Launch Services, the
+    /// command line): a folder in a tab of its own, a file in its folder,
+    /// selected. A tab already showing that folder is reused.
+    pub fn open_local_path(&mut self, path: &std::path::Path, cx: &mut Context<Self>) -> Option<u64> {
+        let (uri, select) = local_target(path)?;
+        let p = self.pane_index(cx);
+        let existing = self.panes[p].tabs.iter().find(|t| t.folder.read(cx).uri == uri).map(|t| t.id);
+        let id = match existing {
+            Some(id) => {
+                self.activate_tab(p, id, cx);
+                id
+            }
+            None => self.add_tab(p, &uri, true, None, None, cx),
+        };
+        if let Some(name) = select {
+            if let Some(t) = self.tab_mut(id) {
+                t.select_only(Some(name));
+            }
+            // The list may still be loading: scroll to the file once it's there.
+            let Some(src) = self.tab(id).map(|t| t.folder.downgrade()) else { return Some(id) };
+            self._tasks.push(cx.spawn(async move |this, cx| {
+                for _ in 0..100 {
+                    cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
+                    let Some(s) = src.upgrade() else { return };
+                    if cx.update(|cx| s.read(cx).status) != Status::Loading {
+                        let _ = this.update(cx, |w, cx| {
+                            if let Some(t) = w.tab(id) {
+                                t.reveal_cursor.set(true);
+                            }
+                            cx.notify();
+                        });
+                        return;
+                    }
+                }
+            }));
+        }
+        cx.notify();
+        Some(id)
     }
 
     pub fn back(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -1424,6 +1552,34 @@ pub fn describe(items: &[ItemRef]) -> String {
     }
 }
 
+/// What to show for a local path: (folder URI, file name to select).
+/// A folder shows itself; a file shows its parent folder with it selected.
+/// `None` if the path doesn't exist.
+pub fn local_target(path: &std::path::Path) -> Option<(String, Option<String>)> {
+    // Drops a trailing slash and "." parts, so URIs match the ones tabs use.
+    let path: std::path::PathBuf = path.components().collect();
+    let meta = std::fs::metadata(&path).ok()?;
+    if meta.is_dir() {
+        return Some((url::Url::from_file_path(&path).ok()?.to_string(), None));
+    }
+    let parent = path.parent()?;
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    Some((url::Url::from_file_path(parent).ok()?.to_string(), Some(name)))
+}
+
+/// A local path from a `file://` URL (what Launch Services hands over) or a
+/// plain path (the command line, relative to the current folder).
+pub fn local_path_of(arg: &str) -> Option<std::path::PathBuf> {
+    if arg.starts_with("file:") {
+        return url::Url::parse(arg).ok()?.to_file_path().ok();
+    }
+    if arg.is_empty() || arg.contains("://") {
+        return None;
+    }
+    let p = std::path::Path::new(arg);
+    Some(if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().ok()?.join(p) })
+}
+
 /// The workspace, from anywhere.
 /// file:// URI of the user's home folder (the Home page if unknown).
 pub fn user_home_uri() -> String {
@@ -1435,4 +1591,38 @@ pub fn user_home_uri() -> String {
 
 pub fn ws(cx: &App) -> Entity<Workspace> {
     AppState::get(cx).workspace.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_matches_like_lowercase_contains() {
+        for (name, q) in [("Report_2024.PDF", "port_2"), ("abc", "abcd"), ("ABC", ""), ("Ärger.txt", "ärg"), ("x", "x"), ("Photos", "tos"), ("ab", "B")] {
+            let q = q.to_lowercase();
+            assert_eq!(contains_folded(name, &q), name.to_lowercase().contains(&q), "{name} / {q}");
+        }
+
+    }
+
+    #[test]
+    fn system_paths_open_as_folder_or_selected_file() {
+        let dir = std::env::temp_dir().join(format!("cx-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a b.txt");
+        std::fs::write(&file, "x").unwrap();
+        let dir_uri = url::Url::from_file_path(dir.components().collect::<std::path::PathBuf>()).unwrap().to_string();
+
+        // Launch Services hands folders over with a trailing slash.
+        let url = url::Url::from_directory_path(&dir).unwrap().to_string();
+        assert!(url.ends_with('/'));
+        assert_eq!(local_target(&local_path_of(&url).unwrap()), Some((dir_uri.clone(), None)));
+        // A file opens its folder with the file selected.
+        let furl = url::Url::from_file_path(&file).unwrap().to_string();
+        assert_eq!(local_target(&local_path_of(&furl).unwrap()), Some((dir_uri, Some("a b.txt".into()))));
+        assert_eq!(local_target(&dir.join("missing")), None);
+        assert_eq!(local_path_of("sftp://host/x"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

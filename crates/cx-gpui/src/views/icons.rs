@@ -3,7 +3,7 @@
 //! the Details view; selection, clicks, drag and drop, inline rename and
 //! menus go through `FileList` so they behave the same everywhere.
 
-use super::file_list::{drop_files, DragPreview, DraggedFiles, FileList};
+use super::file_list::{drop_files, DragPreview, DraggedFiles, FileList, RowCtx};
 use crate::folder::ItemRef;
 use crate::settings::Settings;
 use crate::theme::{with_alpha, Theme};
@@ -55,12 +55,18 @@ pub fn render(list: &mut FileList, window: &mut Window, cx: &mut Context<FileLis
         "icons",
         row_count,
         cx.processor(move |this: &mut FileList, range: std::ops::Range<usize>, window, cx| {
-            let rows = this.with_tab(cx, |tab, _| tab.visible(cx));
+            let (rows, dir) = this.with_tab(cx, |tab, _| (tab.visible(cx), tab.dir_uri(cx)));
+            if crate::perf::enabled() && !range.is_empty() {
+                let uri = this.with_tab(cx, |tab, _| tab.source(cx).uri.clone());
+                crate::perf::rows_shown(&uri, rows.len());
+            }
+            let ctx = this.row_ctx(window, cx);
             range
                 .map(|r| {
                     let start = r * cols;
                     let end = (start + cols).min(rows.len());
-                    let tiles: Vec<AnyElement> = (start..end).filter_map(|i| rows.get(i).cloned().map(|row| tile(this, i, row, icon, window, cx))).collect();
+                    let tiles: Vec<AnyElement> =
+                        (start..end).filter_map(|i| rows.get(i).cloned().map(|row| tile(this, &ctx, &dir, i, row, icon, window, cx))).collect();
                     div().flex().h(px(cell_h)).pt(px(8.)).pl(px(12.)).gap(px(8.)).children(tiles).into_any_element()
                 })
                 .collect()
@@ -134,20 +140,34 @@ pub fn render(list: &mut FileList, window: &mut Window, cx: &mut Context<FileLis
         .into_any_element()
 }
 
-fn tile(list: &mut FileList, i: usize, row: ItemRef, icon: f32, window: &mut Window, cx: &mut Context<FileList>) -> AnyElement {
+#[allow(clippy::too_many_arguments)]
+fn tile(list: &mut FileList, ctx: &RowCtx, dir: &str, i: usize, row: ItemRef, icon: f32, window: &mut Window, cx: &mut Context<FileList>) -> AnyElement {
     let t = *Theme::get(cx);
     let (cell_w, cell_h) = cell(icon);
-    let (bg, border, opacity) = list.row_colors(&row, 0, window, cx);
+    let (bg, border, opacity) = list.row_colors_in(ctx, &row, 0, cx);
     let e = &row.entry;
-    let uri = list.with_tab(cx, |tab, _| tab.uri_of(&row, cx));
+    let uri = row.uri.clone().unwrap_or_else(|| crate::format::child_uri(dir, &e.name));
     let rename = list.rename_input(row.key());
-    let payload = list.drag_payload(&row, cx);
+    let payload = list.drag_payload(&row);
     let viewer = cx.entity_id();
     let picture = thumb(&e.name, e.is_dir, e.executable, e.modified, &uri, icon, Fit::Contain, 0.78, viewer, window, cx);
     let (r1, r2) = (row.clone(), row.clone());
     let is_dir = e.is_dir;
     let drop_uri = uri.clone();
     let renaming = rename.is_some();
+    let selected = bg != gpui::transparent_black() && bg != t.fresh && bg != t.zebra;
+    let focused = bg == t.sel;
+    // Finder-style: a soft backdrop behind the picture and a pill on the name,
+    // rather than a box around the whole tile.
+    let picture = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(5.))
+        .rounded(px(8.))
+        .when(selected, |d| d.bg(with_alpha(t.text, 0.10)))
+        .when(border.is_some() && !selected, |d| d.border_1().border_color(border.unwrap()))
+        .child(picture);
     div()
         .id(("tile", i))
         .flex()
@@ -160,16 +180,14 @@ fn tile(list: &mut FileList, i: usize, row: ItemRef, icon: f32, window: &mut Win
         .pt(px(8.))
         .px(px(4.))
         .pb(px(4.))
-        .rounded(px(6.))
-        .bg(bg)
-        .border_1()
-        .border_color(border.unwrap_or(gpui::transparent_black()))
+        .rounded(px(8.))
+        .when(!selected && bg != gpui::transparent_black(), |d| d.bg(bg))
         .opacity(if e.hidden { 0.55 } else { opacity })
         .text_color(t.text)
-        .when(bg == gpui::transparent_black(), |d| d.hover(|s| s.bg(t.hover)))
+        .when(!selected, |d| d.hover(|s| s.bg(with_alpha(t.text, 0.04))))
         .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev, w, cx| this.row_mouse_down(&r1, ev, w, cx)))
         .on_click(cx.listener(move |this, ev, w, cx| this.click_row(&r2, ev, w, cx)))
-        .when(!renaming, |d| d.on_drag(payload, move |d, _, _, cx| cx.new(|_| DragPreview(d.clone()))).external_drag_payload(|d: &DraggedFiles, _, _| crate::views::file_list::external_payload(d)))
+        .when(!renaming, |d| d.on_drag(payload, move |d, _, _, cx| cx.new(|_| DragPreview(d.clone()))).external_drag_payload(|d: &DraggedFiles, _, cx| crate::views::file_list::external_payload(d, cx)))
         .when(is_dir, |d| {
             d.drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(t.accent_soft).border_color(t.accent))
                 .on_drop(move |files: &DraggedFiles, w, cx| drop_files(files, drop_uri.clone(), w, cx))
@@ -192,16 +210,21 @@ fn tile(list: &mut FileList, i: usize, row: ItemRef, icon: f32, window: &mut Win
                     .child(input),
             ),
             None => d.child(
-                div()
-                    .w_full()
-                    .flex_none()
-                    .text_center()
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .line_clamp(2)
-                    .overflow_hidden()
-                    .text_color(if bg == gpui::transparent_black() { with_alpha(t.text, 0.92) } else { t.text })
-                    .child(e.name.clone()),
+                div().w_full().flex().justify_center().child(
+                    div()
+                        .max_w_full()
+                        .flex_none()
+                        .px(px(5.))
+                        .rounded(px(5.))
+                        .text_center()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .line_clamp(2)
+                        .overflow_hidden()
+                        .when(selected, |d| d.bg(if focused { t.accent } else { with_alpha(t.text, 0.16) }))
+                        .text_color(if selected && focused { t.accent_text } else { t.text })
+                        .child(e.name.clone()),
+                ),
             ),
         })
         .into_any_element()

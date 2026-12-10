@@ -6,6 +6,7 @@
 use super::controls::{add_row, card, empty_note, entry, group, group_title, link, remove_button, select, small_button, srow};
 use crate::backend::{self, error_text};
 use crate::commands::{self, Command, COMMANDS};
+use crate::default_app;
 use crate::folder::SHARING_URI;
 use crate::icons::{icon, icon_bold, Icon};
 use crate::settings::{Keymap, Settings, ViewMode};
@@ -17,7 +18,7 @@ use crate::ui::{button, checkbox, toggle, ButtonKind};
 use crate::workspace::ws;
 use cx_engine::{Engine, PeerStatus};
 use gpui::{
-    div, img, point, prelude::*, px, AnyElement, App, Context, Entity, FocusHandle, FontWeight, Image, ImageFormat, Keystroke, MouseButton, ScrollHandle, SharedString,
+    div, img, point, prelude::*, px, AnyElement, App, ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight, Image, ImageFormat, Keystroke, MouseButton, ScrollHandle, SharedString,
     Subscription, Window,
 };
 use std::future::Future;
@@ -62,6 +63,8 @@ pub struct SettingsDialog {
     // Sharing
     code: Option<String>,
     app_icon: Arc<Image>,
+    // General: who opens folders (asked when the dialog opens, and after a change)
+    default_app: default_app::State,
     _subs: Vec<Subscription>,
 }
 
@@ -110,6 +113,7 @@ pub fn show(page: Option<&str>, _: &mut Window, cx: &mut App) {
             new_as: "text",
             code: None,
             app_icon: Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON.to_vec())),
+            default_app: default_app::state(),
             _subs: subs,
         }
     });
@@ -300,7 +304,51 @@ impl SettingsDialog {
             ],
             cx,
         );
-        div().flex().flex_col().child(keyboard).child(appearance).child(safety).into_any_element()
+        div().flex().flex_col().child(keyboard).child(appearance).child(safety).child(self.default_browser(cx)).into_any_element()
+    }
+
+    /// "Open folders with Cross Explore": the system's folder handler.
+    fn default_browser(&mut self, cx: &mut Context<Self>) -> Div {
+        let t = *Theme::get(cx);
+        let st = &self.default_app;
+        let mut buttons = div().flex().flex_none().gap(px(6.));
+        if st.unavailable.is_some() {
+            buttons = buttons.child(small_button("default-how", "Copy build command", cx).on_click(|_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string("crates/cx-gpui/bundle.sh --install".to_string()));
+                toast(cx, "Copied: run it from the repository, then open Cross Explore from Applications");
+            }));
+        } else {
+            if !st.is_default {
+                buttons = buttons.child(small_button("default-make", "Make default", cx).on_click(cx.listener(|d, _, _, cx| {
+                    match default_app::make_default() {
+                        Ok(m) => toast(cx, m),
+                        Err(e) => toast_error(cx, e),
+                    }
+                    d.default_app = default_app::state();
+                    cx.notify();
+                })));
+            }
+            if !st.system_is_default {
+                let label = format!("Restore {}", default_app::SYSTEM_BROWSER);
+                buttons = buttons.child(small_button("default-restore", label, cx).on_click(cx.listener(|d, _, _, cx| {
+                    match default_app::restore_system() {
+                        Ok(m) => toast(cx, m),
+                        Err(e) => toast_error(cx, e),
+                    }
+                    d.default_app = default_app::state();
+                    cx.notify();
+                })));
+            }
+        }
+        let note = div().px(px(14.)).pb(px(12.)).text_size(px(11.5)).line_height(px(16.)).text_color(t.text3).child(default_app::LIMITS);
+        group(
+            "Default file browser",
+            vec![
+                srow("Use Cross Explore as the file browser", Some(st.unavailable.clone().unwrap_or_else(|| st.summary.clone()).into()), buttons, cx).into_any_element(),
+                note.into_any_element(),
+            ],
+            cx,
+        )
     }
 
     // ---- Shortcuts ----
@@ -819,7 +867,7 @@ impl SettingsDialog {
             .pt(px(36.))
             .child(img(self.app_icon.clone()).size(px(64.)).rounded(px(14.)).mb(px(12.)))
             .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).mb(px(2.)).child("Cross Explore"))
-            .child(div().text_size(px(11.5)).text_color(t.text3).child(format!("Version {}", env!("CARGO_PKG_VERSION"))))
+            .child(div().text_size(px(11.5)).text_color(t.text3).child(format!("Version {}", app_version())))
             .child(
                 div()
                     .max_w(px(280.))
@@ -1090,4 +1138,16 @@ fn update_share(i: usize, read_only: Option<bool>, cx: &mut App) {
         }
     }
     peer_call(cx, move |e| async move { e.peer_set_shares(shares).await });
+}
+
+/// The app's version: the one the release scripts bump (tauri.conf.json),
+/// since the crates themselves stay at 0.1.0.
+fn app_version() -> &'static str {
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        serde_json::from_str::<serde_json::Value>(include_str!("../../../../app/src-tauri/tauri.conf.json"))
+            .ok()
+            .and_then(|v| v["version"].as_str().map(str::to_string))
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+    })
 }

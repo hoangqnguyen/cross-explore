@@ -5,7 +5,7 @@
 
 use super::code::{self, CodeLine};
 use crate::theme::{mono_font, ui_font, Theme};
-use gpui::{div, font, prelude::*, px, AnyElement, App, FontStyle, FontWeight, Hsla, ScrollHandle, SharedString, StyledText, TextRun, UnderlineStyle};
+use gpui::{div, font, prelude::*, px, AnyElement, App, FontStyle, FontWeight, Hsla, ListAlignment, ListState, SharedString, StyledText, TextRun, UnderlineStyle};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -50,6 +50,23 @@ pub enum Block {
 
 pub struct MdDoc {
     pub blocks: Vec<Block>,
+}
+
+impl MdDoc {
+    /// Rough memory held, for the preview cache.
+    pub fn cost(&self) -> usize {
+        let il = |i: &Inline| i.text.len() + i.spans.len() * 24 + 48;
+        self.blocks
+            .iter()
+            .map(|b| match b {
+                Block::Heading(_, i) | Block::Para(i) | Block::Quote(i) => il(i),
+                Block::Code(lines) => lines.iter().map(|l| l.text.len() + l.toks.len() * 24 + 48).sum(),
+                Block::List(items) => items.iter().map(|it| il(&it.text) + 64).sum(),
+                Block::Rule => 16,
+                Block::Table { head, rows, .. } => head.iter().chain(rows.iter().flatten()).map(il).sum(),
+            })
+            .sum()
+    }
 }
 
 /// Find `pat` in `s` at or after byte `from`.
@@ -421,10 +438,43 @@ fn code_block(lines: &[CodeLine], t: &Theme) -> AnyElement {
         .into_any_element()
 }
 
+/// A list state for `doc`: the view lays out only the blocks in sight (a
+/// long file has thousands), and keeps their measured heights across frames.
+pub fn list_state(doc: &MdDoc) -> ListState {
+    ListState::new(doc.blocks.len(), ListAlignment::Top, px(600.))
+}
+
 /// The rendered document in its scrolling box.
-pub fn view(id: impl Into<gpui::ElementId>, doc: Arc<MdDoc>, scroll: &ScrollHandle, cx: &App) -> AnyElement {
+pub fn view(doc: Arc<MdDoc>, state: &ListState, cx: &App) -> AnyElement {
     let t = *Theme::get(cx);
-    let body = div().flex().flex_col().gap(px(8.)).children(doc.blocks.iter().map(|b| -> AnyElement {
+    let n = doc.blocks.len();
+    let body = gpui::list(state.clone(), move |i, _, _| {
+        // Blocks are spaced 8 apart; the box's padding goes on the first and last.
+        div()
+            .px(px(14.))
+            .pt(px(if i == 0 { 12. } else { 0. }))
+            .pb(px(if i + 1 == n { 12. } else { 8. }))
+            .child(block(&doc.blocks[i], &t))
+            .into_any_element()
+    })
+    .size_full();
+    div()
+        .size_full()
+        .min_h_0()
+        .bg(t.layer2)
+        .rounded(px(6.))
+        .border_1()
+        .border_color(t.stroke)
+        .overflow_hidden()
+        .text_size(px(13.))
+        .line_height(gpui::relative(1.6))
+        .child(body)
+        .into_any_element()
+}
+
+fn block(b: &Block, t: &Theme) -> AnyElement {
+    let t = *t;
+    {
         match b {
             Block::Heading(n, il) => {
                 let size = match n {
@@ -511,23 +561,7 @@ pub fn view(id: impl Into<gpui::ElementId>, doc: Arc<MdDoc>, scroll: &ScrollHand
                     .into_any_element()
             }
         }
-    }));
-    div()
-        .id(id.into())
-        .size_full()
-        .min_h_0()
-        .overflow_y_scroll()
-        .track_scroll(scroll)
-        .px(px(14.))
-        .py(px(12.))
-        .bg(t.layer2)
-        .rounded(px(6.))
-        .border_1()
-        .border_color(t.stroke)
-        .text_size(px(13.))
-        .line_height(gpui::relative(1.6))
-        .child(body)
-        .into_any_element()
+    }
 }
 
 #[cfg(test)]
