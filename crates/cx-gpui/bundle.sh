@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
-# Build "Cross Explore (GPUI).app": a release build of cross-explore-gpui in a
-# macOS app bundle that declares folders as documents, so it can open folders
-# macOS hands it and become the default file browser (Settings → General →
+# Build "Cross Explore.app", the macOS release: cross-explore-gpui in an app
+# bundle that declares folders as documents, so it can open folders macOS
+# hands it and become the default file browser (Settings → General →
 # Default file browser). macOS only finds an app by its bundle id (needed for
 # that) when it's in an Applications folder, so use --install for that.
 #
 #   crates/cx-gpui/bundle.sh             build into <target>/release/bundle/macos/
 #   crates/cx-gpui/bundle.sh --install   …then copy to /Applications (or
 #                                        ~/Applications) and register it
+#   crates/cx-gpui/bundle.sh --dmg       …and a drag-to-Applications DMG in
+#                                        <target>/release/bundle/dmg/
 #   crates/cx-gpui/bundle.sh --no-build  bundle the existing release binary
 #
-# Needs only the Rust toolchain and the tools every Mac has (codesign,
-# plutil). The bundle is signed ad hoc, which Launch Services accepts locally;
-# shipping it to other Macs needs a Developer ID signature and notarization.
+# Signed ad hoc unless APPLE_SIGNING_IDENTITY names a Developer ID identity
+# in the keychain; then it's signed with the hardened runtime, ready to ship
+# (notarization is a separate step).
 set -euo pipefail
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
@@ -23,21 +25,21 @@ fi
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
-# The file name sets it apart from the Tauri app; macOS shows DISPLAY_NAME
-# (menu bar, "Open With", its own confirmation prompts).
-NAME="Cross Explore (GPUI)"
+NAME="Cross Explore"
 DISPLAY_NAME="Cross Explore"
 BIN="cross-explore-gpui"
-# The Tauri app is dev.crossexplore.explorer; this one sits beside it.
-BUNDLE_ID="dev.crossexplore.explorer.gpui"
+# The same id the earlier (Tauri) releases used, so this one replaces them.
+BUNDLE_ID="dev.crossexplore.explorer"
 MIN_MACOS="11.0"
 
 install=0
 build=1
+dmg=0
 for arg in "$@"; do
   case "$arg" in
     --install) install=1 ;;
     --no-build) build=0 ;;
+    --dmg) dmg=1 ;;
     -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
@@ -146,8 +148,26 @@ PLIST
 plutil -lint -s "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
-codesign --force --sign - --timestamp=none "$APP"
+if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+  codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP"
+else
+  codesign --force --sign - --timestamp=none "$APP"
+fi
 codesign --verify --strict "$APP"
+
+if [[ $dmg == 1 ]]; then
+  DMG_DIR="$TARGET_DIR/release/bundle/dmg"
+  ARCH="$(uname -m)"; [[ "$ARCH" == arm64 ]] && ARCH=aarch64
+  DMG="$DMG_DIR/Cross.Explore_${VERSION}_${ARCH}.dmg"
+  STAGE="$(mktemp -d)"
+  cp -R "$APP" "$STAGE/"
+  ln -s /Applications "$STAGE/Applications"
+  mkdir -p "$DMG_DIR"; rm -f "$DMG"
+  hdiutil create -quiet -volname "$DISPLAY_NAME" -srcfolder "$STAGE" -fs HFS+ -format UDZO "$DMG"
+  rm -rf "$STAGE"
+  [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]] && codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG"
+  echo "Built $DMG"
+fi
 
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 if [[ $install == 1 ]]; then
