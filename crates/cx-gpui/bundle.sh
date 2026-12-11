@@ -10,11 +10,15 @@
 #                                        ~/Applications) and register it
 #   crates/cx-gpui/bundle.sh --dmg       …and a drag-to-Applications DMG in
 #                                        <target>/release/bundle/dmg/
+#   crates/cx-gpui/bundle.sh --notarize  …and notarize + staple the app (and
+#                                        the DMG with --dmg)
 #   crates/cx-gpui/bundle.sh --no-build  bundle the existing release binary
 #
 # Signed ad hoc unless APPLE_SIGNING_IDENTITY names a Developer ID identity
-# in the keychain; then it's signed with the hardened runtime, ready to ship
-# (notarization is a separate step).
+# in the keychain; then it's signed with the hardened runtime, ready to ship.
+# --notarize needs that identity and App Store Connect API key credentials:
+# NOTARY_KEY (path to AuthKey_<id>.p8), NOTARY_KEY_ID and NOTARY_ISSUER, or
+# NOTARY_PROFILE (a `xcrun notarytool store-credentials` keychain profile).
 set -euo pipefail
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
@@ -35,11 +39,13 @@ MIN_MACOS="11.0"
 install=0
 build=1
 dmg=0
+notarize=0
 for arg in "$@"; do
   case "$arg" in
     --install) install=1 ;;
     --no-build) build=0 ;;
     --dmg) dmg=1 ;;
+    --notarize) notarize=1 ;;
     -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
@@ -48,6 +54,33 @@ done
 # The shipped app's version (the Tauri app's), not the crates'.
 VERSION="$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$ROOT/app/src-tauri/tauri.conf.json" | head -n1)"
 VERSION="${VERSION:-0.0.0}"
+
+notary_args=()
+if [[ $notarize == 1 ]]; then
+  [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]] || { echo "--notarize needs APPLE_SIGNING_IDENTITY (Developer ID)" >&2; exit 1; }
+  if [[ -n "${NOTARY_PROFILE:-}" ]]; then
+    notary_args=(--keychain-profile "$NOTARY_PROFILE")
+  elif [[ -n "${NOTARY_KEY:-}" && -n "${NOTARY_KEY_ID:-}" && -n "${NOTARY_ISSUER:-}" ]]; then
+    notary_args=(--key "${NOTARY_KEY/#\~/$HOME}" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER")
+  else
+    echo "--notarize needs NOTARY_PROFILE, or NOTARY_KEY + NOTARY_KEY_ID + NOTARY_ISSUER" >&2; exit 1
+  fi
+fi
+
+# Submit a file to Apple's notary service, wait, and print the log on failure.
+notarize_file() {
+  local file="$1" out id status
+  echo "Notarizing $(basename "$file")…"
+  out="$(xcrun notarytool submit "$file" "${notary_args[@]}" --wait --output-format plist)"
+  id="$(plutil -extract id raw -o - - <<<"$out")"
+  status="$(plutil -extract status raw -o - - <<<"$out")"
+  if [[ "$status" != Accepted ]]; then
+    echo "Notarization $status ($id):" >&2
+    xcrun notarytool log "$id" "${notary_args[@]}" >&2 || true
+    exit 1
+  fi
+  echo "Notarized ($id)"
+}
 
 if [[ $build == 1 ]]; then
   (cd "$HERE" && cargo build --release --bin "$BIN")
@@ -155,6 +188,15 @@ else
 fi
 codesign --verify --strict "$APP"
 
+if [[ $notarize == 1 ]]; then
+  ZIP="$(mktemp -d)/$NAME.zip"
+  ditto -c -k --keepParent "$APP" "$ZIP"
+  notarize_file "$ZIP"
+  rm -rf "$(dirname "$ZIP")"
+  xcrun stapler staple -q "$APP"
+  spctl --assess --type execute "$APP"
+fi
+
 if [[ $dmg == 1 ]]; then
   DMG_DIR="$TARGET_DIR/release/bundle/dmg"
   ARCH="$(uname -m)"; [[ "$ARCH" == arm64 ]] && ARCH=aarch64
@@ -166,6 +208,11 @@ if [[ $dmg == 1 ]]; then
   hdiutil create -quiet -volname "$DISPLAY_NAME" -srcfolder "$STAGE" -fs HFS+ -format UDZO "$DMG"
   rm -rf "$STAGE"
   [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]] && codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG"
+  if [[ $notarize == 1 ]]; then
+    notarize_file "$DMG"
+    xcrun stapler staple -q "$DMG"
+    spctl --assess --type open --context context:primary-signature "$DMG"
+  fi
   echo "Built $DMG"
 fi
 
