@@ -629,7 +629,11 @@ impl FileList {
         let n = rows.len();
         let row_h = t.row_h;
         let header = {
-            let col = |key: SortKey, label: &'static str, width: Option<f32>, right: bool, cx: &mut Context<Self>| {
+            // Every column has its width; Name gives way when the pane is narrow.
+            // Columns are packed from the left (as in Finder and Explorer), so a
+            // wide window leaves room at the end instead of stretching Name.
+            let col = |key: SortKey, label: &'static str, width: f32, right: bool, cx: &mut Context<Self>| {
+                let name = key == SortKey::Name;
                 let active = sort.key == key;
                 div()
                     .id(SharedString::from(format!("col-{label}")))
@@ -639,34 +643,31 @@ impl FileList {
                     .gap(px(4.))
                     .h_full()
                     .px(px(8.))
-                    .map(|d| match width {
-                        Some(w) => d.w(px(w)).flex_none(),
-                        None => d.flex_1().min_w(px(120.)),
-                    })
+                    .w(px(width))
+                    .map(|d| if name { d.flex_shrink_1().min_w(px(120.)) } else { d.flex_none() })
                     .when(right, |d| d.justify_end())
                     .text_color(if active { t.text2 } else { t.text3 })
                     .when(active, |d| d.font_weight(gpui::FontWeight::MEDIUM))
                     .hover(|s| s.text_color(t.text))
                     .cursor_pointer()
-                    // A hairline between columns, like Finder's list header.
-                    .when(width.is_some(), |d| d.child(div().absolute().left_0().top(px(6.)).bottom(px(6.)).w(px(1.)).bg(t.stroke)))
+                    // A hairline after each column, like Finder's list header.
+                    .child(div().absolute().right_0().top(px(6.)).bottom(px(6.)).w(px(1.)).bg(t.stroke))
                     .child(label)
                     .when(active, |d| d.child(icon(if sort.desc { Icon::ChevronDown } else { Icon::ChevronUp }, px(10.), t.text2)))
                     .on_click(cx.listener(move |_, _, _, cx| ws(cx).update(cx, |w, cx| w.sort_by(key, cx))))
-                    .when(width.is_some(), |d| {
-                        d.child(
-                            div()
-                                .id(SharedString::from(format!("resize-{label}")))
-                                .absolute()
-                                .left(px(-3.))
-                                .top_0()
-                                .bottom_0()
-                                .w(px(6.))
-                                .cursor_col_resize()
-                                .on_click(|_, _, cx| cx.stop_propagation())
-                                .on_drag(ColumnResize(key), |_, _, _, cx| cx.new(|_| EmptyView)),
-                        )
-                    })
+                    // Drag a column's right edge to size it.
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("resize-{label}")))
+                            .absolute()
+                            .right(px(-3.))
+                            .top_0()
+                            .bottom_0()
+                            .w(px(6.))
+                            .cursor_col_resize()
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .on_drag(ColumnResize(key), |_, _, _, cx| cx.new(|_| EmptyView)),
+                    )
             };
             div()
                 .flex()
@@ -678,29 +679,34 @@ impl FileList {
                 .text_size(px(11.5))
                 .on_drag_move(cx.listener(move |_, e: &gpui::DragMoveEvent<ColumnResize>, _, cx| {
                     let ColumnResize(key) = *e.drag(cx);
-                    let right = e.bounds.right();
-                    let x = e.event.position.x;
+                    let left = f32::from(e.bounds.left());
+                    let avail = f32::from(e.bounds.size.width);
+                    let x = f32::from(e.event.position.x);
                     Settings::update(cx, |d| {
                         let c = &mut d.details_cols;
-                        // Each fixed column's left edge is dragged; widths grow leftward.
-                        let after = |k: SortKey, c: &crate::settings::DetailsCols| match k {
-                            SortKey::Modified => c.kind + c.size,
-                            SortKey::Type => c.size,
-                            _ => 0.,
-                        };
-                        let w = (f32::from(right - x) - after(key, c) - 8.).clamp(60., 400.);
+                        let fixed = c.modified + c.kind + c.size;
+                        // Name as drawn: it shrinks when the pane can't fit every column.
+                        let name = c.name.min(avail - fixed).max(120.);
+                        let start = left
+                            + match key {
+                                SortKey::Name => 0.,
+                                SortKey::Modified => name,
+                                SortKey::Type => name + c.modified,
+                                SortKey::Size => name + c.modified + c.kind,
+                            };
+                        let w = x - start;
                         match key {
-                            SortKey::Modified => c.modified = w,
-                            SortKey::Type => c.kind = w,
-                            SortKey::Size => c.size = w,
-                            SortKey::Name => {}
+                            SortKey::Name => c.name = w.clamp(120., (avail - fixed).max(120.)),
+                            SortKey::Modified => c.modified = w.clamp(60., 400.),
+                            SortKey::Type => c.kind = w.clamp(60., 400.),
+                            SortKey::Size => c.size = w.clamp(60., 400.),
                         }
                     });
                 }))
-                .child(col(SortKey::Name, "Name", None, false, cx))
-                .child(col(SortKey::Modified, "Date modified", Some(cols.modified), false, cx))
-                .child(col(SortKey::Type, "Type", Some(cols.kind), false, cx))
-                .child(col(SortKey::Size, "Size", Some(cols.size), true, cx))
+                .child(col(SortKey::Name, "Name", cols.name, false, cx))
+                .child(col(SortKey::Modified, "Date modified", cols.modified, false, cx))
+                .child(col(SortKey::Type, "Type", cols.kind, false, cx))
+                .child(col(SortKey::Size, "Size", cols.size, true, cx))
         };
         let now = now_ms();
         let list = uniform_list(
@@ -822,7 +828,8 @@ impl FileList {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .flex_1()
+                    .w(px(cols.name))
+                    .flex_shrink_1()
                     .min_w(px(120.))
                     .px(px(8.))
                     .pl(px(4. + indent))

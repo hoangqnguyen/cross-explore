@@ -160,11 +160,11 @@ fn render_row(r: Row, current: &str, expanded: &gpui::Entity<Expanded>, cx: &App
                 .when_some(r.meter, |d, m| {
                     d.child(
                         div()
-                            .h(px(3.))
+                            .h(px(2.))
                             .w_full()
                             .rounded_full()
-                            .bg(t.stroke_strong)
-                            .child(div().h_full().rounded_full().bg(if m > 0.9 { t.danger } else { t.accent }).w(gpui::relative(m))),
+                            .bg(t.stroke)
+                            .child(div().h_full().rounded_full().bg(if m > 0.95 { t.danger } else { with_alpha(t.text, 0.35) }).w(gpui::relative(m))),
                     )
                 }),
         )
@@ -376,13 +376,23 @@ pub fn render(window: &mut Window, cx: &mut App) -> AnyElement {
                 r.menu = Some(server_menu(srv.uri.clone(), true));
                 out.push(render_row(r, &current, &expanded, cx));
             }
-            for d in nearby.iter().filter(|d| !d.is_self()) {
+            // One row per name: the same machine can show up twice (say over
+            // the LAN and the tailnet before discovery merges them).
+            let mut shown: Vec<&cx_discovery::Device> = Vec::new();
+            for d in nearby.iter().filter(|d| !d.is_self() && device_target(d).is_some()) {
+                let better = |a: &cx_discovery::Device, b: &cx_discovery::Device| (a.is_online(), a.shares.len()) > (b.is_online(), b.shares.len());
+                match shown.iter_mut().find(|s| s.name.eq_ignore_ascii_case(&d.name)) {
+                    Some(s) if better(d, s) => *s = d,
+                    Some(_) => {}
+                    None => shown.push(d),
+                }
+            }
+            for d in shown {
                 let Some(target) = device_target(d) else { continue };
                 let offline = !d.is_online();
                 let open = exp.contains(&d.id);
                 let mut r = Row::new(SharedString::from(format!("dev-{}", d.id)), d.name.clone(), target.clone(), device_icon(d.kind));
                 r.dim = offline;
-                r.live = d.tailnet.as_ref().is_some_and(|t| t.online);
                 r.title = Some(format!("{}{}{}", d.name, if d.tailnet.is_some() { " · tailnet" } else { "" }, if offline { " · offline" } else { "" }));
                 if !d.shares.is_empty() {
                     r.expander = Some((d.id.clone(), open));
@@ -435,7 +445,8 @@ pub fn render(window: &mut Window, cx: &mut App) -> AnyElement {
         if !collapsed("drives") {
             for v in &p.volumes {
                 let mut r = Row::new(SharedString::from(format!("vol-{}", v.uri)), v.name.clone(), v.uri.clone(), if v.removable { Icon::External } else { Icon::Drive });
-                if v.total > 0 {
+                // Disk images and other read-only volumes report no free space; a full bar there means nothing.
+                if v.total > 0 && v.free > 0 {
                     r.meter = Some(1. - v.free as f32 / v.total as f32);
                     r.title = Some(format!("{} free of {}", format_size(v.free), format_size(v.total)));
                 }

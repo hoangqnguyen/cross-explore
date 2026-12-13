@@ -1,5 +1,5 @@
 //! The command bar: New folder, clipboard and file actions, Sort / View /
-//! More menus, recently used commands, and the preview toggle.
+//! More menus, and the dual-pane and preview toggles.
 
 use crate::commands::{self, by_id, enabled, item, item_as, shortcut};
 use crate::icons::{icon, Icon};
@@ -9,7 +9,7 @@ use crate::theme::Theme;
 use crate::ui::{separator_v, tool_button, tooltip};
 use crate::views::file_list::sort_menu;
 use crate::workspace::ws;
-use gpui::{div, point, prelude::*, px, AnyElement, App, ClickEvent, ElementId, SharedString, Window};
+use gpui::{div, point, prelude::*, px, AnyElement, App, ClickEvent, ElementId, Window};
 
 fn tip(id: &str, cx: &App) -> String {
     let label = by_id(id).map(|c| c.label).unwrap_or("");
@@ -99,16 +99,6 @@ fn more_menu(cx: &App) -> Vec<MenuItem> {
     v
 }
 
-fn recent_menu(id: String) -> Vec<MenuItem> {
-    vec![
-        MenuItem::new("Remove from recent", move |_, cx| {
-            let id = id.clone();
-            Settings::update(cx, |d| d.recent_commands.retain(|x| *x != id))
-        }),
-        MenuItem::new("Clear recent commands", |_, cx| Settings::update(cx, |d| d.recent_commands.clear())),
-    ]
-}
-
 /// The bar's height for a theme (the root lays it out before drawing it).
 pub fn height(t: &Theme) -> f32 {
     if t.compact {
@@ -139,13 +129,6 @@ pub fn render(_window: &mut Window, cx: &mut App) -> AnyElement {
         ViewMode::Gallery => Icon::Gallery,
         ViewMode::Details => Icon::Rows,
     };
-    let recent: Vec<&'static commands::Command> = Settings::get(cx)
-        .recent_commands
-        .iter()
-        .filter_map(|id| by_id(id))
-        .filter(|c| !(c.hidden)(cx))
-        .take(6)
-        .collect();
     let preview_on = Settings::get(cx).preview_pane;
     let dual_on = Settings::get(cx).dual;
     let chevron = |cx: &App| icon(Icon::ChevronDown, px(12.), Theme::get(cx).text2);
@@ -195,21 +178,6 @@ pub fn render(_window: &mut Window, cx: &mut App) -> AnyElement {
                 state::open_menu(cx, items, below(e))
             }),
         )
-        .when(!recent.is_empty(), |d| {
-            d.child(separator_v(cx)).child(
-                div().flex().flex_1().min_w_0().overflow_hidden().gap(px(2.)).children(recent.into_iter().map(|c| {
-                    let id = c.id;
-                    let label: SharedString = c.label.trim_end_matches('…').to_string().into();
-                    tool_button(SharedString::from(format!("recent-{id}")), Some(c.icon.unwrap_or(Icon::Command)), Some(label), (c.when)(cx), cx)
-                        .tooltip(tooltip(tip(id, cx)))
-                        .on_click(move |_, w, cx| commands::run(id, w, cx))
-                        .on_mouse_down(gpui::MouseButton::Right, move |e, _, cx| {
-                            cx.stop_propagation();
-                            state::open_menu(cx, recent_menu(id.to_string()), e.position)
-                        })
-                })),
-            )
-        })
         .child(div().flex_1())
         .child(
             tool_button("dual", Some(Icon::DualPane), None, true, cx)

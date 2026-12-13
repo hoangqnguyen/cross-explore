@@ -75,6 +75,7 @@ impl Render for StatusBar {
             .flex_none()
             .items_center()
             .gap(px(10.))
+            .w_full()
             .h(px(HEIGHT))
             .px(px(12.))
             .bg(t.layer)

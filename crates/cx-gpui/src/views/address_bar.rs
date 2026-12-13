@@ -542,22 +542,19 @@ impl Render for AddressBar {
             Some(div().flex_none().px(px(8.)).child(crate::ui::spinner(14., cx)).into_any_element())
         } else {
             live.map(|m| {
-                let (color, label, tip) = match m {
-                    WatchMode::Live => (t.live, "Live", "Live: changes to this folder appear automatically"),
-                    _ => (t.warning, "Auto", "This server can't push changes, so the folder is checked every few seconds"),
+                let (color, tip) = match m {
+                    WatchMode::Live => (with_alpha(t.live, 0.7), "Live: changes to this folder appear automatically"),
+                    _ => (t.warning, "This server can't push changes, so the folder is checked every few seconds"),
                 };
                 div()
                     .id("live")
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(5.))
                     .px(px(8.))
-                    .text_size(px(12.))
-                    .text_color(t.text2)
+                    .h_full()
                     .tooltip(tooltip(tip))
-                    .child(div().size(px(7.)).rounded_full().bg(color))
-                    .when(!compact, |d| d.child(label))
+                    .child(div().size(px(6.)).rounded_full().bg(color))
                     .into_any_element()
             })
         };

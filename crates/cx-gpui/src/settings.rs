@@ -77,10 +77,17 @@ pub struct SavedWorkspace {
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DetailsCols {
+    /// The Name column's width; it gives way when the window is narrower.
+    #[serde(default = "default_name_width")]
+    pub name: f32,
     pub modified: f32,
     #[serde(rename = "type")]
     pub kind: f32,
     pub size: f32,
+}
+
+fn default_name_width() -> f32 {
+    420.
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -146,7 +153,7 @@ impl Default for SettingsData {
             sidebar_width: 232.,
             preview_width: 300.,
             column_width: 240.,
-            details_cols: DetailsCols { modified: 190., kind: 150., size: 100. },
+            details_cols: DetailsCols { name: default_name_width(), modified: 190., kind: 150., size: 100. },
             default_view: ViewMode::Details,
             icon_size: 96.,
             keymap: if cfg!(target_os = "macos") { Keymap::Finder } else { Keymap::Explorer },
