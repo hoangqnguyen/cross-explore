@@ -409,7 +409,8 @@ impl Render for AddressBar {
                     keep_from -= 1;
                 }
             }
-            let hidden: Vec<(String, String)> = crumbs[1..keep_from.max(1)].iter().map(|c| (c.uri.clone(), c.label.to_string())).collect();
+            // No crumbs at all while a location is still resolving.
+            let hidden: Vec<(String, String)> = crumbs.get(1..keep_from.max(1)).unwrap_or_default().iter().map(|c| (c.uri.clone(), c.label.to_string())).collect();
             let weak = cx.entity().downgrade();
             row = row.child(
                 gpui::canvas(

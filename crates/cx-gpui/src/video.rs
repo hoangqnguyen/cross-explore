@@ -24,6 +24,7 @@ pub enum Source {
 }
 
 impl Source {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn label(&self) -> String {
         match self {
             Source::Path(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
