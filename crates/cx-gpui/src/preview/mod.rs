@@ -472,7 +472,28 @@ pub fn content(loader: &Entity<Loader>, e: &Entry, uri: &str, large: bool, cx: &
         })
     };
     let open_uri = uri.to_string();
+    // Local videos and audio play right here where the platform has a player.
+    let slot = if large { crate::video::Slot::QuickLook } else { crate::video::Slot::Pane };
+    let autoplay = large && Settings::get(cx).preview_autoplay;
+    // Remote ones stream through a local server, so they play without downloading first.
+    let playable = (matches!(kind, Kind::Video | Kind::Audio) && crate::video::supported())
+        .then(|| match local_path(uri) {
+            Some(p) => Some(crate::video::Source::Path(p)),
+            None if crate::stream::streamable(uri) => crate::stream::url_for_app(uri, &e.name, e.size, cx).map(crate::video::Source::Url),
+            None => None,
+        })
+        .flatten();
     let inner: AnyElement = match (&l.content, l.shown_kind) {
+        _ if kind == Kind::Video && playable.is_some() => div().size_full().child(crate::video::surface(slot, playable.clone().unwrap_or(crate::video::Source::Url(String::new())), autoplay)).into_any_element(),
+        _ if kind == Kind::Audio && playable.is_some() => div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(20.))
+            .w_full()
+            .child(file_icon(&e.name, false, false, 96., cx))
+            .child(div().w(px(if large { 420. } else { 240. })).max_w_full().h(px(40.)).child(crate::video::surface(slot, playable.clone().unwrap_or(crate::video::Source::Url(String::new())), autoplay)))
+            .into_any_element(),
         (Content::Image(p), _) => {
             let (name, dir, exe) = (e.name.clone(), e.is_dir, e.executable);
             let big = large;

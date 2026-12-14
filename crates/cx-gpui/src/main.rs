@@ -24,7 +24,9 @@ mod term;
 mod theme;
 mod thumbs;
 mod timings;
+mod stream;
 mod ui;
+mod video;
 mod views;
 mod workspace;
 
@@ -35,6 +37,9 @@ use state::AppState;
 use theme::Theme;
 
 fn main() {
+    if let Some(p) = std::env::var("CX_GPUI_VIDEO_SELFTEST").ok() {
+        std::process::exit(if video_selftest(&p) { 0 } else { 1 });
+    }
     perf::process_started();
     let (backend, mut events) = match backend::Backend::start() {
         Ok(b) => b,
@@ -199,4 +204,33 @@ fn open_urls(urls: Vec<String>, cx: &mut App) {
     if let Some(win) = cx.windows().first() {
         let _ = win.update(cx, |_, window, _| window.activate_window());
     }
+}
+
+/// `CX_GPUI_VIDEO_SELFTEST=<path or URI>`: a local path plays directly; a URI
+/// (sftp://…, peer://…, or file://… to test the server) plays through the
+/// stream server, which is first checked against a plain range request.
+fn video_selftest(arg: &str) -> bool {
+    if !arg.contains("://") {
+        return video::selftest(video::Source::Path(arg.into()));
+    }
+    let Ok((backend, _events)) = backend::Backend::start() else {
+        eprintln!("video selftest: the engine didn't start");
+        return false;
+    };
+    let name = arg.rsplit('/').next().unwrap_or("file").to_string();
+    let size = backend.rt.block_on(backend.engine.stat(arg)).map(|e| e.size).unwrap_or(0);
+    let Some(url) = stream::url_for(&backend.engine, &backend.rt, arg, &name, 0) else {
+        eprintln!("video selftest: no stream server");
+        return false;
+    };
+    eprintln!("video selftest: {size} bytes, streaming as {url}");
+    if !stream::check_range(&url, size) {
+        return false;
+    }
+    let ok = video::selftest(video::Source::Url(url));
+    // CX_GPUI_STREAM_HOLD=<secs>: keep serving a while (to measure with curl).
+    if let Some(secs) = std::env::var("CX_GPUI_STREAM_HOLD").ok().and_then(|s| s.parse().ok()) {
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+    }
+    ok
 }

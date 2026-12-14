@@ -114,6 +114,18 @@ impl Render for Root {
         }
         let dialog = state::ui(cx).dialog.clone();
         let palette = state::ui(cx).palette.clone();
+        let ql = quicklook::render(window, cx);
+        // Native video players sit above everything GPUI draws: hide them under overlays.
+        let covered = {
+            use crate::video::Slot;
+            if menu.is_some() || dialog.is_some() || palette.is_some() {
+                vec![Slot::Pane, Slot::QuickLook]
+            } else if ql.is_some() {
+                vec![Slot::Pane]
+            } else {
+                vec![]
+            }
+        };
 
         let panes_el = div()
             .flex()
@@ -195,7 +207,7 @@ impl Render for Root {
             )
             .child(toasts::render(cx))
             .children(transfers::render(window, cx))
-            .children(quicklook::render(window, cx))
+            .children(ql)
             .children(palette)
             .children(dialog.map(|d| div().absolute().inset_0().child(d)))
             .when_some(menu, |d, (view, pos, _)| {
@@ -211,5 +223,6 @@ impl Render for Root {
                 .child(crate::ui::menu::overlay(view, pos))
             })
             .children(crate::perf::frame_end_marker())
+            .child(div().absolute().size_0().child(crate::video::sweep(covered)))
     }
 }
