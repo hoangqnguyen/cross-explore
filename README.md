@@ -7,10 +7,8 @@ SMB, SFTP, FTP/FTPS, WebDAV, S3, Google Drive, Dropbox and OneDrive, finds share
 on your LAN and Tailscale tailnet by itself, and lets your own devices browse each
 other directly (peer mode).
 
-The desktop app is native Rust on [GPUI](https://gpui.rs), the GPU-drawn UI framework
-behind the Zed editor, so lists of tens of thousands of files scroll at full frame rate and
-previews show in a frame. The earlier Tauri 2 + Svelte 5 app is still in `app/`, used for
-the mobile builds and Windows until the native app ships there.
+Built with Rust (Tauri 2) and Svelte 5. The macOS installer is about 9 MB, and the app is
+17 MB installed.
 
 ![Details view](docs/screenshots/details.png)
 
@@ -117,7 +115,6 @@ crates/
   cx-cli        `cx` headless peer server and client
   cx-testkit    In-memory provider for tests
   cx-bench      Performance budget checks
-  cx-gpui       The desktop app: native GPUI UI on the same crates (bundle.sh builds the macOS .app and .dmg)
 app/
   src-tauri     Tauri shell: IPC commands, cxfile:// + cxthumb:// streaming, setup
   src           Svelte 5 UI (views, panes, dialogs, command registry, stores)
@@ -127,25 +124,6 @@ docs/PLAN.md    The design and roadmap this was built from
 ```
 
 ## Build and run
-
-### Desktop app (native)
-
-Requirements: Rust 1.100+ (`crates/cx-gpui/rust-toolchain.toml` pins it).
-
-```sh
-cd crates/cx-gpui
-cargo run --release -- ~/Downloads     # run it
-./bundle.sh --install                  # macOS: build Cross Explore.app into /Applications
-./bundle.sh --dmg                      # macOS: …and a drag-to-Applications DMG
-CX_GPUI_SMOKE=1 cargo run              # open every view and dialog, then quit
-```
-
-Linux release (.deb + AppImage, in Docker): `docker/linux-gpui/build.sh` → `dist/linux/`.
-Build dependencies are listed in `docker/linux-gpui/Dockerfile`.
-
-`CX_ISOLATED=<dir>` keeps all data and settings in `<dir>`, apart from your real ones.
-
-### Tauri app, mobile, terminal UI and headless server
 
 Requirements: Rust 1.92+, Node 20+. On Linux you also need `libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libssl-dev libdbus-1-dev libxdo-dev`
 (see `docker/linux-build/Dockerfile`).
@@ -180,7 +158,7 @@ macOS remembers the grant per code signature. Sign your builds with a stable ide
 isn't treated as a new app:
 
 ```sh
-APPLE_SIGNING_IDENTITY="Developer ID Application: Your Name (TEAMID)" crates/cx-gpui/bundle.sh --dmg
+APPLE_SIGNING_IDENTITY="Developer ID Application: Your Name (TEAMID)" npx tauri build
 ```
 
 ### Building on Windows (x64)
